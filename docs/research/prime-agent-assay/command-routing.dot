@@ -1,0 +1,8 @@
+digraph routing {
+ argv -> rotate_global_flags -> handle_public_command;
+ handle_public_command -> removed [label="removed name"]; removed -> "print hint, exit 1";
+ handle_public_command -> "daemon client cmds" [label="list sessions stop rename send schedule attach"];
+ handle_public_command -> "local cmds" [label="status doctor shutdown mcp package update prompt skills factory telemetry incident"];
+ handle_public_command -> rewrite [label="model list / session export"];
+ handle_public_command -> "parse_args (flags) -> TUI / print / rpc / acp / a2a / daemon" [label="no public command"];
+}

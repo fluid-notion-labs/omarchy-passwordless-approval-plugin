@@ -1,0 +1,71 @@
+// Key types / traits and their relationships (see ARCHITECTURE.md section 3).
+digraph types {
+  rankdir=TB; node [shape=record, fontname="Helvetica", fontsize=10];
+
+  subgraph cluster_types { label="pa-types (shared vocabulary)"; style=dashed;
+    DaemonCommand [label="{DaemonCommand|enum, tag=type\nprompt, attach, create, steer, ...}"];
+    DaemonOutbound [label="{DaemonOutbound|enum: daemon_hello, response,\nsession_event, roster_update, ...}"];
+    FileEntry [label="{FileEntry|enum: Header, Message,\nToolStarted, ToolProgress, ...\n(session JSONL row)}"];
+    GoalState [label="{GoalState / GoalStatus}"];
+  }
+
+  subgraph cluster_agent { label="pa-agent"; style=dashed;
+    Agent [label="{Agent|run loop, queues, abort}"];
+    AgentTool [label="{<<trait>> AgentTool|execute(id, params, AbortSignal)}"];
+    ModelStream [label="{<<trait>> ModelStream|next_event / result / close}"];
+    AgentEvent [label="{AgentEvent|enum: AgentStart, ..., AgentEnd}"];
+  }
+
+  subgraph cluster_ai { label="pa-ai"; style=dashed;
+    Providers [label="{provider modules|anthropic, openai_*, google*,\nbedrock, mistral, faux}"];
+    Registry [label="{model registry /\nmodels_generated.rs}"];
+  }
+
+  subgraph cluster_core { label="pa-core"; style=dashed;
+    SessionEngine_core [label="{SessionEngine / AgentSession|prompt, compaction, refine, goals}"];
+    ToolDefinition [label="{ToolDefinition|python_repl, rename, stdout}"];
+    Bridge [label="{ToolDefinitionBridge}"];
+    ReplKernelManager [label="{ReplKernelManager|execute / interrupt / snapshot}"];
+    HostRequestHandlers [label="{HostRequestHandlers|map type -> HostHandlerFn}"];
+    RlmSubagentHost [label="{<<trait>> RlmSubagentHost|spawn, collect, list, delete,\ncreate_session}"];
+    ReplProtocol [label="{kernel::protocol|Request / Event enums (v3)}"];
+    HarnessState [label="{HarnessState|prompt, memory, skill,\nsubagent, factory entries}"];
+    SessionManager [label="{SessionManager|append-only JSONL writer}"];
+  }
+
+  subgraph cluster_daemon { label="pa-daemon"; style=dashed;
+    SessionEngine_d [label="{<<trait>> SessionEngine|daemon turn contract}"];
+    AgentSessionEngine [label="{AgentSessionEngine}"];
+    TurnRunner [label="{TurnRunner|admit queue, run, settle}"];
+    QueueLanes [label="{QueueLanes / QueuedItem}"];
+    SupervisorChild [label="{SupervisorChildSessions|impl RlmSubagentHost}"];
+    SpawnLedger [label="{RlmSpawnLedger|spawn/rename/delete JSONL}"];
+    WorkerDescriptor [label="{WorkerDescriptor|durable worker JSON}"];
+  }
+
+  subgraph cluster_factory { label="pa-factory"; style=dashed;
+    Machine [label="{Machine / Diagnostic|machine.toml loader,\ntype checker, compiler}"];
+  }
+
+  AgentSessionEngine -> SessionEngine_d [arrowhead=onormal, label="impl"];
+  AgentSessionEngine -> SessionEngine_core [label="wraps"];
+  TurnRunner -> SessionEngine_d [label="drives"];
+  TurnRunner -> QueueLanes;
+  SessionEngine_core -> Agent [label="owns"];
+  SessionEngine_core -> SessionManager [label="persists"];
+  SessionEngine_core -> ReplKernelManager;
+  SessionEngine_core -> HarnessState [label="digest/refine"];
+  Agent -> ModelStream [label="consumes"]; Agent -> AgentTool [label="dispatches"]; Agent -> AgentEvent [label="emits"];
+  Bridge -> AgentTool [arrowhead=onormal, label="impl"]; Bridge -> ToolDefinition [label="wraps"];
+  ToolDefinition -> ReplKernelManager [label="python_repl executes"];
+  ReplKernelManager -> ReplProtocol; ReplKernelManager -> HostRequestHandlers [label="dispatch host_request"];
+  HostRequestHandlers -> RlmSubagentHost [label="rlm.spawn etc."];
+  SupervisorChild -> RlmSubagentHost [arrowhead=onormal, label="impl"];
+  SupervisorChild -> SpawnLedger;
+  SupervisorChild -> DaemonCommand [label="creates child via"];
+  ModelStream -> Providers [label="adapter (JSON round-trip)", style=dashed];
+  Providers -> Registry;
+  SessionManager -> FileEntry; TurnRunner -> DaemonOutbound [label="emits"];
+  HostRequestHandlers -> Machine [label="factory.compile", style=dashed];
+  SessionEngine_core -> GoalState;
+}

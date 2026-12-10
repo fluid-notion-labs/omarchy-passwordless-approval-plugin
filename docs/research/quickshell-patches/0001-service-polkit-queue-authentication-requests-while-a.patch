@@ -1,0 +1,35 @@
+From b0b590dc85d0ca6116b64b8ac788cc007031c91f Mon Sep 17 00:00:00 2001
+From: Nick Hemsley <nick.hems@gmail.com>
+Date: Thu, 10 Dec 2026 20:25:37 +0800
+Subject: [PATCH 1/2] service/polkit: queue authentication requests while a
+ flow is active
+
+initiateAuthentication checked queuedRequests.size() == 1, but the active request is popped from the queue, so a second request arriving during an active flow was activated immediately and replaced (orphaned) the active AuthFlow. Only activate when no flow is active, and continue with the next request if one has no usable identities.
+---
+ src/services/polkit/agentimpl.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/services/polkit/agentimpl.cpp b/src/services/polkit/agentimpl.cpp
+index 9b4d822..605e14b 100644
+--- a/src/services/polkit/agentimpl.cpp
++++ b/src/services/polkit/agentimpl.cpp
+@@ -108,7 +108,7 @@ void PolkitAgentImpl::initiateAuthentication(AuthRequest* request) {
+ 
+ 	this->queuedRequests.emplace_back(request);
+ 
+-	if (this->queuedRequests.size() == 1) {
++	if (!this->bActiveFlow.value()) {
+ 		this->activateAuthenticationRequest();
+ 	}
+ }
+@@ -150,6 +150,7 @@ void PolkitAgentImpl::activateAuthenticationRequest() {
+ 		) << "no supported identities available for authentication request, cancelling.";
+ 		req->cancel("Error requesting authentication: no supported identities available.");
+ 		delete req;
++		this->activateAuthenticationRequest();
+ 		return;
+ 	}
+ 
+-- 
+2.56.1
+

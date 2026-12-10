@@ -1,0 +1,49 @@
+// Process / component graph of a running prime-agent (see ARCHITECTURE.md section 4).
+digraph runtime {
+  rankdir=LR; node [shape=box, fontname="Helvetica"]; compound=true;
+
+  subgraph cluster_clients { label="frontends (clients)";
+    tui   [label="pa-tui\n(interactive)"];
+    print [label="pa-cli print/json/rpc"];
+    acp   [label="ACP stdio / A2A HTTP\n(pa-daemon acp/, a2a/)"];
+    ext   [label="external gateway\n(intended, docs/frontend-contract.md)", style=dashed];
+  }
+
+  subgraph cluster_daemon { label="daemon: pa-daemon binary";
+    sup [label="supervisor process\n(accept loop, roster, ledgers,\nsingle-use peer tickets)", style=filled, fillcolor="#cfe8ff"];
+    w1  [label="worker process #1\n(one per active session)\nTurnRunner + SessionCore", style=filled, fillcolor="#cfe8ff"];
+    w2  [label="worker process #2\n(RLM child session)", style=filled, fillcolor="#cfe8ff"];
+  }
+
+  subgraph cluster_inproc { label="inside worker (in-process libs)";
+    eng [label="AgentSessionEngine\n(pa-daemon) -> pa-core SessionEngine"];
+    loop [label="pa-agent loop\n(Agent, ModelStream, AgentTool)"];
+    prov [label="pa-ai providers\n(HTTP streaming)"];
+    km  [label="ReplKernelManager\n(pa-core kernel/)"];
+  }
+
+  subgraph cluster_kernel { label="kernel child process (Python)";
+    repl [label="python -m rlm.repl\n(persistent __main__, protocol v3)", style=filled, fillcolor="#fff2cc"];
+    rlmpkg [label="rlm package: harness, mcp,\nbash, factory, skills"];
+    mcps [label="MCP servers\n(stdio / HTTP)", shape=component];
+    bashjobs [label="rlm.bash child\nprocess groups", shape=component];
+  }
+
+  subgraph cluster_ext { label="external";
+    llm [label="LLM provider APIs", shape=cloud];
+    disk [label="~/.prime/agent/\nsessions/*.jsonl, harness/, logs,\ndaemon-workers/, usage-ledger/,\nauth store, settings", shape=folder];
+  }
+
+  tui -> sup [label="JSONL v7\nunix socket"];
+  print -> sup; acp -> sup; ext -> sup [style=dashed];
+  sup -> w1 [label="spawn +\nworker socket"]; sup -> w2;
+  tui -> w1 [label="direct attach\n(10s ticket)", style=dashed];
+  w1 -> sup [label="supervisor link\n(roster, send_message,\nspawn child)"];
+  w1 -> eng; eng -> loop; loop -> prov; prov -> llm [label="HTTPS"];
+  loop -> eng [label="tool call", style=dashed];
+  eng -> km; km -> repl [label="stdin/fd JSONL\nexecute / host_reply"];
+  repl -> km [label="events / host_request"];
+  repl -> rlmpkg; rlmpkg -> mcps; rlmpkg -> bashjobs;
+  sup -> w2 [label="rlm.spawn -> create", style=dotted];
+  w1 -> disk; sup -> disk; repl -> disk [label="harness_state.json"];
+}

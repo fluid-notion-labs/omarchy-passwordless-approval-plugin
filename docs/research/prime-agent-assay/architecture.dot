@@ -1,0 +1,7 @@
+digraph arch {
+ rankdir=LR;
+ user [label="User terminal"]; cli [label="prime-agent CLI/TUI\n(pa-cli, pa-tui)"]; daemon [label="Daemon / supervisor\n(pa-daemon)"];
+ worker [label="Session worker\n+ Python kernel"]; sub [label="Subagent worker"]; prov [label="Providers (pa-ai)"]; mcp [label="MCP servers"];
+ cron [label="Cron/heartbeat store"]; fs [label="~/.prime/agent", shape=folder]; a2a [label="A2A client"];
+ user->cli; cli->daemon [label="Daemon v7 JSONL"]; daemon->worker; worker->sub [label="rlm.spawn"]; worker->prov; worker->mcp; daemon->cron; cli->fs; a2a->cli [label="--mode a2a HTTP/SSE"];
+}

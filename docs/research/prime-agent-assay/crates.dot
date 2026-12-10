@@ -1,0 +1,41 @@
+// Crate dependency graph, derived from each crates/*/Cargo.toml [dependencies] (solid)
+// and [dev-dependencies] (dashed). Arrow A -> B means "A depends on B".
+digraph crates {
+  rankdir=TB; node [shape=box, fontname="Helvetica"]; edge [color="#555555"];
+
+  subgraph cluster_root { label="composition root / tooling"; style=dashed;
+    "pa-cli" [style=filled, fillcolor="#ffe9b3"];
+    "pa-perf" [style=filled, fillcolor="#eeeeee"];
+  }
+  subgraph cluster_ui { label="client UI"; style=dashed;
+    "pa-tui"; "crossterm (vendor/ patched)" [shape=component];
+  }
+  subgraph cluster_service { label="session service"; style=dashed;
+    "pa-daemon" [style=filled, fillcolor="#cfe8ff"];
+    "pa-core"   [style=filled, fillcolor="#cfe8ff"];
+  }
+  subgraph cluster_engine { label="engine libraries"; style=dashed;
+    "pa-agent"; "pa-ai"; "pa-models"; "pa-factory";
+  }
+  subgraph cluster_leaf { label="leaf crates (no workspace deps)"; style=dashed;
+    "pa-types" [style=filled, fillcolor="#d8f5d0"];
+    "pa-telemetry";
+  }
+
+  "pa-cli" -> "pa-types"; "pa-cli" -> "pa-core"; "pa-cli" -> "pa-ai"; "pa-cli" -> "pa-agent";
+  "pa-cli" -> "pa-daemon"; "pa-cli" -> "pa-tui"; "pa-cli" -> "pa-telemetry"; "pa-cli" -> "pa-factory";
+  "pa-cli" -> "pa-models" [style=dashed]; "pa-cli" -> "crossterm (vendor/ patched)" [style=dashed];
+
+  "pa-perf" -> "pa-types"; "pa-perf" -> "pa-core"; "pa-perf" -> "pa-daemon";
+
+  "pa-tui" -> "pa-types"; "pa-tui" -> "crossterm (vendor/ patched)";
+
+  "pa-daemon" -> "pa-types"; "pa-daemon" -> "pa-core"; "pa-daemon" -> "pa-agent";
+  "pa-daemon" -> "pa-ai"; "pa-daemon" -> "pa-telemetry"; "pa-daemon" -> "pa-models" [style=dashed];
+
+  "pa-core" -> "pa-types"; "pa-core" -> "pa-factory"; "pa-core" -> "pa-ai";
+  "pa-core" -> "pa-models"; "pa-core" -> "pa-agent"; "pa-core" -> "pa-telemetry";
+
+  "pa-models" -> "pa-ai"; "pa-models" -> "pa-types";
+  "pa-ai" -> "pa-types";
+}
