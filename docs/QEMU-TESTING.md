@@ -57,26 +57,65 @@ folders, nothing written to the base image.
 
 ## Get the plugin into the guest
 
-From another host terminal, using the `ssh ...` command that `vm-boot` printed:
+The guest has no Rust, so build the gate on the host and copy the binary to where the tests
+and installer expect it. From another host terminal, using the options `vm-boot` printed
+(`$SSH` below stands for `ssh -i <key> -p 2222 -o BatchMode=yes -o IdentitiesOnly=yes
+-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null omarchy@127.0.0.1`):
 
 ```sh
-tar -C ~/Projects/omarchy -cf - omarchy-passwordless-approval-plugin | ssh <printed options> omarchy@127.0.0.1 'tar -xf - -C ~'
+(cd gate && cargo build --release --locked)
+tar -C .. --exclude=target --exclude=.git -cf - omarchy-passwordless-approval-plugin | $SSH 'tar -xf - -C ~'
+D=omarchy-passwordless-approval-plugin/gate/target/release
+cat gate/target/release/approve-gate | $SSH "mkdir -p \$D && cat > \$D/approve-gate && chmod 755 \$D/approve-gate"
 ```
 
-Then follow "Install" in [DESIGN.md](../DESIGN.md) **inside the guest**: `./build-gate.sh`,
-`omarchy plugin add`, disable `omarchy.polkit`, enable `nick.approve-gate`,
-`sudo ./install-pam.sh`, then `pkexec true`.
+Then, **in the guest** (sudo password `omarchy`):
 
-Run `python3 test/gate_test.py && bash test/install_pam_test.sh` in the guest first.
+```sh
+cd ~/omarchy-passwordless-approval-plugin
+sudo bash test/install_pam_test.sh && sudo python3 test/gate_test.py   # need root (root-owned fixtures, SO_PEERCRED)
+sudo install -m 0755 -o root -g root gate/target/release/approve-gate /usr/local/libexec/approve-gate
+git init -q && git add -A && git -c user.email=a@b -c user.name=t commit -qm vm   # omarchy plugin add wants a git URL
+export OMARCHY_PATH=/usr/share/omarchy
+omarchy plugin add file://$PWD --yes
+omarchy plugin disable omarchy.polkit && omarchy plugin enable nick.approve-gate
+sudo ./install-pam.sh      # PAM rule + helper sandbox drop-in; seeds /etc/pam.d/polkit-1
+```
+
+Open a terminal **from the desktop session**, not from SSH. Polkit matches agents by login
+session, so a terminal started over SSH falls back to the text password prompt. From SSH:
+
+```sh
+export XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=wayland-1
+export HYPRLAND_INSTANCE_SIGNATURE=$(ls $XDG_RUNTIME_DIR/hypr | head -1)
+hyprctl dispatch 'hl.dsp.exec_cmd("foot")'      # Hyprland 4 uses Lua dispatch syntax
+```
+
+## Run the test
+
+Run **one** `pkexec` at a time (see the README limitation). This helper logs to
+`~/pkexec.log`, so the result can be read from outside the VM:
+
+```sh
+cat > ~/pk.sh <<'EOF'
+#!/bin/bash
+{ date; echo "session: $(cat /proc/$$/sessionid)"; pkexec true; echo "exit=$?"; date; } 2>&1 | tee -a ~/pkexec.log
+EOF
+chmod +x ~/pk.sh && ~/pk.sh
+```
+
+Expected: a toast with Approve/Reject and no password field. Approve gives `exit=0`; Reject
+or Esc fails with "Not authorized"; 60 s with no click rejects. A password prompt in the
+terminal means the gate did not answer: check `journalctl -b | grep approve-gate` as root.
+`pam_exec ... failed: exit code 2` means a gate error (for example the wrong uid).
 
 ## What this checks
 
 The "Not yet verified" list in DESIGN.md: helper sandbox reaching the socket, QML in the
 real shell, bar widget, cancel while PAM is running.
 
-## Not verified yet
+## Known issues
 
-- `-display gtk` overriding `-display none` in `vm-boot`.
-- Whether `virtio-vga` (no GL) is enough for Hyprland, or `virtio-vga-gl` with
-  `-display gtk,gl=on` is needed.
-- Whether Rust is installed in the guest for `build-gate.sh`.
+- `-display gtk` works through `QEMU_EXTRA`. A screenshot taken through the QMP `screendump`
+  command comes out garbled (scaling); use a screenshot of the VM window instead.
+- Two overlapping `pkexec` calls hang the older one (Quickshell bug, see README).
