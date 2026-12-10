@@ -61,9 +61,16 @@ makes PAM succeed, the flow reports `authenticationSucceeded`, the toast closes.
 
 ### Concurrency
 
-Quickshell serialises requests (docs: queued in arrival order, one starts when none is
-active) so the gate that connects always belongs to `polkitAgent.flow`. The agent attaches
-at most one gate per flow; any other connection (no active flow, second connection,
+**Known limitation (v0.0.1): one request at a time.** Quickshell's docs say requests are
+queued, but `initiateAuthentication` only checks that its (private) queue has one entry, and
+the active request has already been removed from it. A second request therefore replaces the
+active flow; the replaced flow is never finished and its `pkexec` hangs. Completing the
+orphan would also finish the *current* flow (every flow is connected to the same finish
+handler). The plugin cannot work around this safely, and a gate cannot be matched to a flow
+without the cookie. The fix belongs in Quickshell (queue properly, expose the queue).
+
+With one request at a time, the gate that connects belongs to `polkitAgent.flow`. The agent
+attaches at most one gate per flow; any other connection (no active flow, second connection,
 `pkttyagent`-style text agents) gets `DENY -` and the gate exits 1.
 
 ## Protocol (line based, `\n`, max 512 bytes/line)
@@ -112,8 +119,14 @@ Agent D-Bus path is `/org/omarchy/ApproveGateAgent` (the stock agent owns
 - No keyboard approve: the toast only takes keyboard focus while a password is being typed,
   and Approve is click-only (+600ms arming delay), so a stray Enter or a click aimed at the
   window underneath cannot approve. Esc (rejects) is the only key binding.
-- The gate runs as your uid, not root (`pam_exec` uses the real uid unless `seteuid`).
-  It is root-owned and not user-writable (`build-gate.sh`), since it runs inside PAM.
+- The gate usually runs as **root**: polkit's socket-activated helper
+  (`polkit-agent-helper@.service`) is a root service. It takes the user from `PAM_USER`
+  (set by `pam_exec`), looks up that uid, and checks the socket directory and `SO_PEERCRED`
+  against it. Without `PAM_USER` it uses its own uid (tests). It is root-owned and not
+  user-writable (`build-gate.sh`), since it runs inside PAM.
+- The helper's sandbox hides `/run/user` (`ProtectHome=yes`), so `install-pam.sh` adds a
+  drop-in `polkit-agent-helper@.service.d/approve-gate.conf` with `ProtectHome=read-only`
+  (the gate only connects to an existing socket) and removes it on uninstall.
 - Every failure path is non-zero and falls through to the next factor.
 - sudo is **not** covered: it does not go through the polkit agent (no flow, no command).
 
@@ -136,14 +149,21 @@ Agent D-Bus path is `/org/omarchy/ApproveGateAgent` (the stock agent owns
 ./build-gate.sh                              # builds, installs /usr/local/libexec/approve-gate (root:root)
 omarchy plugin add <this repo> && omarchy plugin disable omarchy.polkit && omarchy plugin enable nick.approve-gate
 sudo -s                                      # keep a root shell open while testing
-sudo ./install-pam.sh                        # adds the rule (backup: polkit-1.pre-approve-gate)
+sudo ./install-pam.sh                        # adds the rule + helper sandbox drop-in (backup: polkit-1.pre-approve-gate)
 pkexec true                                  # should show the toast
 sudo ./install-pam.sh uninstall              # exact undo
 ```
 
-## Not yet verified (needs a live Omarchy session)
+## Verification status
 
-Verified here: gate behaviour (26 integration scenarios incl. `SO_PEERCRED`, 5 unit tests),
+Verified in a throwaway Omarchy 4.6.0 VM (see docs/QEMU-TESTING.md): the helper runs the gate
+as root (item 1 below was a real failure, fixed with `PAM_USER` + the drop-in), and a
+single `pkexec true` is approved through the toast path. Reject, Esc, the 60 s timeout and the
+bar widget are not yet confirmed there. The list below is the original pre-VM list.
+
+## Not yet verified (original list, pre-VM)
+
+Verified before the VM: gate behaviour (26 integration scenarios incl. `SO_PEERCRED`, 5 unit tests),
 installer on fixtures, QML parses, and every Quickshell/Omarchy API name used was checked
 against the actual sources. **Not** run end to end:
 

@@ -14,11 +14,12 @@
 //!
 //! The gate never learns the cookie from PAM (polkit's helper clears its environment
 //! and keeps the cookie to itself); it only relays what the agent says.
+//! The target user is `PAM_USER` when set (polkit's helper runs as root), else our uid.
 //! Optional argv (from the root-owned PAM file, not from the user):
 //!   --socket PATH   --timeout SECS (verdict wait, 1..=600, default 70)
 
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
-use nix::unistd::getuid;
+use nix::unistd::{getuid, User};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
@@ -118,16 +119,30 @@ fn valid_cookie(c: &str) -> bool {
     !c.is_empty() && c.len() <= MAX_COOKIE && c.bytes().all(|b| b.is_ascii_graphic())
 }
 
+/// The user being authenticated. polkit's socket-activated helper runs as root, so our own
+/// uid is not the user; `pam_exec` exports `PAM_USER`. Without it (tests, direct use) we
+/// are the user.
+fn target_uid() -> Result<u32, String> {
+    match std::env::var("PAM_USER") {
+        Ok(name) if !name.is_empty() => match User::from_name(&name) {
+            Ok(Some(u)) => Ok(u.uid.as_raw()),
+            Ok(None) => Err(format!("unknown PAM_USER {name}")),
+            Err(e) => Err(format!("lookup {name}: {e}")),
+        },
+        _ => Ok(getuid().as_raw()),
+    }
+}
+
 /// Ok(true) = approved, Ok(false) = denied.
 fn run() -> Result<bool, String> {
-    let uid = getuid().as_raw(); // REAL uid: pam_exec runs us as the invoking user unless `seteuid`
+    let uid = target_uid()?;
     let cfg = parse_args(uid)?;
     check_dir(&cfg.socket, uid)?;
 
     let mut stream =
         UnixStream::connect(&cfg.socket).map_err(|e| format!("connect {}: {e}", cfg.socket.display()))?;
 
-    // The server must be our own user's process.
+    // The server must be the target user's process.
     let peer = getsockopt(&stream, PeerCredentials).map_err(|e| format!("SO_PEERCRED: {e}"))?;
     if peer.uid() != uid {
         return Err(format!("peer uid {} != {uid}", peer.uid()));

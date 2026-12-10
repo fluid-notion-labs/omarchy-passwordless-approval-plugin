@@ -9,7 +9,8 @@ bad()  { echo "FAIL $1"; fails=$((fails+1)); }
 chk()  { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 
 GATE="$T/approve-gate"; printf '#!/bin/sh\nexit 2\n' > "$GATE"; chmod 755 "$GATE"
-I() { ./install-pam.sh --gate "$GATE" --pam-file "$1" "${@:2}"; }
+DROPIN="$T/dropin"
+I() { ./install-pam.sh --gate "$GATE" --dropin-dir "$DROPIN" --pam-file "$1" "${@:2}"; }
 
 arch() { cat > "$1" <<'F'
 #%PAM-1.0
@@ -70,13 +71,19 @@ chk "later edits survive uninstall"          'grep -q "added later by omarchy" "
 printf '# nothing active\naccount include system-auth\n' > "$T/n"; cp "$T/n" "$T/n.orig"
 I "$T/n" >/dev/null 2>&1; rc=$?
 chk "refuses file with no auth line"         '[ $rc -ne 0 ] && cmp -s "$T/n" "$T/n.orig"'
-arch "$T/m"; ./install-pam.sh --gate "$T/nope" --pam-file "$T/m" >/dev/null 2>&1; rc=$?
+arch "$T/m"; ./install-pam.sh --gate "$T/nope" --dropin-dir "$DROPIN" --pam-file "$T/m" >/dev/null 2>&1; rc=$?
 chk "refuses when gate binary missing"       '[ $rc -ne 0 ] && ! grep -q approve-gate "$T/m"'
-./install-pam.sh --gate "$GATE" --pam-file "$T/absent" >/dev/null 2>&1; rc=$?
+./install-pam.sh --gate "$GATE" --dropin-dir "$DROPIN" --pam-file "$T/absent" >/dev/null 2>&1; rc=$?
 chk "refuses missing pam file"               '[ $rc -ne 0 ]'
 arch "$T/w"; chmod 444 "$T/w"
 if [ "$(id -u)" != 0 ]; then I "$T/w" >/dev/null 2>&1; chk "refuses unwritable file" '[ $? -ne 0 ]'; else echo "SKIP unwritable-file test (root bypasses perms)"; fi
 ./install-pam.sh --bogus >/dev/null 2>&1; chk "rejects unknown argument" '[ $? -ne 0 ]'
+
+# 6b. systemd drop-in is written on install and removed on uninstall
+arch "$T/d"; I "$T/d" >/dev/null
+chk "install writes the helper drop-in"      'grep -q "^ProtectHome=read-only" "$DROPIN/approve-gate.conf"'
+I "$T/d" uninstall >/dev/null
+chk "uninstall removes the drop-in"          '[ ! -e "$DROPIN/approve-gate.conf" ]'
 
 # 7. uninstall that would empty the auth stack aborts
 printf 'auth sufficient pam_exec.so quiet %s\n# omarchy-approve-gate x\naccount include system-auth\n' "$GATE" > "$T/e"
