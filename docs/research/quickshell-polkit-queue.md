@@ -75,3 +75,12 @@ Patches are on top of master `9b0f339`; `git format-patch -2 -o ~/src/quickshell
 
 ## How to continue
 Rebuild in the VM as above, then run two overlapping `pkexec` calls that wait for input, and check `PolkitAgent.queue.values`, `deny()`, and a daemon-side cancel (Ctrl-C the queued `pkexec`). To upstream: ask the user first, then file `UPSTREAM-ISSUE.md` and PR the two commits.
+
+## Fork and branches (added later)
+- Fork: https://github.com/fluid-notion-labs/quickshell (from the mirror `quickshell-mirror/quickshell`). Local clone `~/src/quickshell`: remote `origin` = fork, `upstream` = mirror.
+- `fix/polkit-queue-overlapping-requests` = `b0b590d` (patch 0001 only).
+- `feat/polkit-expose-request-queue` = `5fe8350` (0001 + 0002).
+- Both are on master `9b0f339`; no rebase was needed, patches are unchanged. Commit subjects follow upstream style (`service/polkit: ...`).
+- No issue or PR was opened upstream; nothing pushed to upstream. The user decides on upstream contact.
+- Build (main session, Omarchy 4.6.0 VM, on top of `2b4501a`): cmake Ninja Release, `-DCRASH_HANDLER=OFF`; guest needed `ninja`, `qt6-shadertools`, `cli11`, `vulkan-headers`. Bind-mounted over `/usr/bin/quickshell`. Two overlapping `pkexec true` both exited 0 (before: the second replaced the first and hung). One run only.
+- **Not verified:** the QML side of 0002. The plugin (`PolkitAgent.qml`, commit `9d4d0c2`) reads `polkitAgent.queue.values` and calls `modelData.deny()`; nobody has seen the list render or `deny()` work. `queue.values` reactivity is untested. The plugin treats a missing `queue` as "single request only", so it also runs on stock Quickshell.
