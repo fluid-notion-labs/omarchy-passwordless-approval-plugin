@@ -1,7 +1,9 @@
 [package]
 name = "approve-gate"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+description = "pam_exec helper: relays the user's Approve/Reject click from the Quickshell polkit agent to PAM"
+publish = false
 
 [profile.release]
 strip = true
@@ -10,6 +12,5 @@ panic = "abort"
 codegen-units = 1
 
 [dependencies]
-nix = "0.28"
-socket2 = "0.5"
-uuid = { version = "1.8", features = ["v4", "fast-rng"] }
+# Pinned and minimal: this binary runs inside the polkit PAM stack.
+nix = { version = "=0.28.0", default-features = false, features = ["socket", "user"] }
