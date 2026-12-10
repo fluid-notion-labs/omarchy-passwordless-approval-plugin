@@ -80,3 +80,31 @@ The gate NEVER sends a cookie and never generates a nonce.
 
 - Gate fails closed: any error, timeout, or signal (panic=abort) is non-zero; only an
   exact OK verdict exits 0. `AuthFlow.cookie` exists in Quickshell, as assumed.
+
+---
+
+# Status after the rewrite (commit following 1794ff4)
+
+All blockers above are addressed in code, and verified where it can be done off-target:
+
+| Item | Resolution | Verified by |
+|---|---|---|
+| 1 gate has no cookie / `XDG_RUNTIME_DIR` | socket path from real uid; agent sends the cookie | gate_test (hello/verdict paths) |
+| 2 `expose_authtok` | removed everywhere; `PAM_AUTHTOK` fallback deleted | installer test `no expose_authtok` |
+| 3 protocol mismatch / nonce | single protocol, no nonce, cookie echoed | 26 gate scenarios |
+| 4 which flow does a gate belong to | Quickshell serialises flows (read `agentimpl.cpp`); extra connections get `DENY -` | source read; gate_test `DENY -` |
+| 5-6 QML used non-existent APIs / runtime errors | rewritten on `Quickshell.Io` `SocketServer`/`Socket`/`SplitParser` | parsed by qmlformat; names checked in Quickshell source; **not run live** |
+| 7 `flow.submit("")` | removed | code |
+| 8 reject falls through to password | `DENY` sent then `cancelAuthenticationRequest()`; any flow end releases the gate | code (live behaviour untested) |
+| nix features, unused deps, lockfile, NUL byte | `nix =0.28.0` + `socket,user`; `uuid`/`socket2` dropped; `Cargo.lock` | `cargo test --locked` (5 pass) |
+| installer dupes / wrong insertion / no uninstall / sudo | one insert before first active `auth`; `uninstall`; polkit-1 only | installer fixture test (20 pass) |
+| manifest / widget | no bogus capability (third parties cannot hold it); own D-Bus path; widget uses `firstPartyServiceFor` own-service pattern from `omarchy.media` | source read |
+
+New issues found while rewriting (not in the first review):
+
+- Nemotron registered **the stock agent's own D-Bus path** `/org/omarchy/PolkitAgent` (two agents cannot share it).
+- The "authentication" capability in the manifest would have been ignored for a third party.
+- A cancelled flow orphans the PAM child (gate stays blocked until its timeout) unless the agent closes the socket. Handled via `releaseGate()`.
+- A stray Enter could approve if the toast grabbed exclusive keyboard focus. Approve is click-only with a 600ms arming delay.
+
+Remaining risks: see DESIGN.md "Not yet verified". No code here has run inside a live Omarchy session.

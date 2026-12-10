@@ -1,145 +1,178 @@
-# Omarchy approval agent: approve/reject every privileged request, no password re-entry
+# Approve Gate: approve/reject every polkit request with one click, no password
 
 ## Goal
 
-A polkit agent plugin for Omarchy (Quickshell) that shows an **Approve / Reject**
-card with the command details for **every** privileged request, without asking
-for the password each time.
+A Quickshell polkit agent plugin for Omarchy that replaces the stock "type your password"
+card with a compact toast: the request text and **Approve / Reject**. No password, no
+polkit caching rule, nothing stored. Polkit still asks for every single request.
 
-## Why the first design was dropped
-
-The first draft cached auth with a polkit rule and then expected a dialog per request.
-That cannot work:
-
-- A warm polkit cache (`AUTH_ADMIN_KEEP`, ~5 min, not rule-configurable) means polkitd
-  grants the request **without calling the agent**. No request, no dialog.
-  `tarides/sudo-proxy/docs/pkexec.md` says the same: "no middle ground in polkit".
-- `AUTH_ADMIN_KEEP_SESSION` and the `{retain_authorization, timeout}` return object are
-  not part of the documented rules API.
-- `flow.isResponseRequired == false` does **not** mean "cached". In the stock
-  `omarchy.polkit` agent it means PAM is waiting on a non-text factor (fingerprint).
-- "Cookie is per-request, so replaying a password fails" was wrong:
-  `AuthFlow::submit()` -> `polkit_agent_session_respond()` on a session created for that
-  flow. Replay into each new flow is how any agent works.
-
-## Chosen design (A): approval as a PAM factor (cookie-only)
-
-Polkit stays in the loop and asks every time. The approval click *is* the factor.
+## Architecture
 
 ```
- pkexec / app / sudo
-     │
- polkitd --(no cache, always asks)--> Quickshell agent (this plugin)
-                                          │  flow.active = true, isResponseRequired=false
-                                          │  card: command + [Approve] [Reject]
-     polkit-agent-helper-1 (setuid root)  |
-     PAM: /etc/pam.d/polkit-1             |
-       auth sufficient pam_exec.so quiet /usr/local/libexec/approve-gate
-                │                         |
-                +---- unix socket <-------+  verdict channel
+ pkexec / app
+     |  (1) request
+     v
+ polkitd ---------------- cookie (unique per request) ---------------+
+     |  (2) D-Bus BeginAuthentication(action, message, cookie)       |
+     v                                                               |
+ Quickshell agent (this plugin, runs as YOU)                         |
+     |  (3) Quickshell queues requests: ONE active flow at a time    |
+     |      flow.cookie == the polkit cookie                         |
+     |  (4) creating the flow starts a PAM session immediately       |
+     v                                                               |
+ polkit-agent-helper-1 (setuid root; clears env; reads cookie from stdin)
+     |  (5) PAM stack /etc/pam.d/polkit-1                            |
+     v                                                               |
+ auth sufficient pam_exec.so quiet /usr/local/libexec/approve-gate   |
+     |  (6) gate runs as YOUR uid, connects to                       |
+     |      /run/user/<uid>/omarchy-approve/verdict.sock             |
+     v                                                               |
+ agent  --(7) "COOKIE <cookie>\n"-->  gate        (gate blocks)      |
+ toast shown; user clicks                                            |
+ agent  --(8) "OK <cookie>\n" or "DENY <cookie>\n"-->  gate          |
+     |                                                               |
+     v  (9) gate exit 0 = PAM success, 1 = deny, 2 = error           |
+ polkit-agent-helper-1 --(10) AuthenticationAgentResponse2(cookie)---+
+     v
+ polkitd: cookie matches the pending request -> grants authorization
 ```
 
-### Complete flow
+### Who knows the cookie
+
+| Component | Knows cookie? | How |
+|---|---|---|
+| polkitd | yes | generates it |
+| Quickshell agent / QML | yes | `flow.cookie` (D-Bus) |
+| polkit-agent-helper-1 | yes | stdin; it calls polkitd back with it at the end |
+| **PAM stack / pam_exec** | **no** | the helper clears its environment and never puts it in PAM |
+| approve-gate | only what the agent tells it | line 1 on the socket |
+
+The cookie is purely a polkitd <-> agent correlation ID. The gate does not need to learn
+it from PAM; the agent *tells* it (step 7) and the verdict must echo it (step 8). That echo
+is an integrity check, not authentication (see Security model). No nonce: it would add
+nothing the same-uid socket does not already give.
+
+### Ordering matters
+
+PAM starts when the flow is created (step 4), **not** when you click. So the gate is
+already connected and blocked when the toast appears; Approve only sends a line. The agent
+never calls `flow.submit()` for approval (nothing is waiting on a prompt). Gate exit 0
+makes PAM succeed, the flow reports `authenticationSucceeded`, the toast closes.
+
+### Concurrency
+
+Quickshell serialises requests (docs: queued in arrival order, one starts when none is
+active) so the gate that connects always belongs to `polkitAgent.flow`. The agent attaches
+at most one gate per flow; any other connection (no active flow, second connection,
+`pkttyagent`-style text agents) gets `DENY -` and the gate exits 1.
+
+## Protocol (line based, `\n`, max 512 bytes/line)
 
 ```
-1. pkexec / systemctl / sudo
-       │
-       ▼
-2. polkitd (daemon)
-       • Generates unique COOKIE per request
-       • Sends request to registered agent via D-Bus
-         (includes: action_id, message, subject, cookie)
-       │
-       ▼ (D-Bus)
-3. QML Agent (your plugin, runs as user)
-       • Receives cookie via AuthFlow.cookie
-       • Stores pending[cookie] = {socket, verdict_pending}
-       • Shows toast: [Approve] [Reject]
-       • User clicks → writes verdict to socket
-       │
-       ▼ User clicks Approve
-4. QML Agent calls flow.submit("")
-       • This triggers polkit-agent-helper-1 (setuid root)
-       • Helper runs PAM stack: /etc/pam.d/polkit-1
-       │
-       ▼
-5. PAM stack
-       auth sufficient pam_exec.so quiet /usr/local/libexec/approve-gate
-       • pam_exec runs approve-gate AS ROOT
-       • approve-gate knows NOTHING about cookie yet
-       │
-       ▼
-6. approve-gate (Rust, runs as root via pam_exec)
-       • Connects to $XDG_RUNTIME_DIR/omarchy-approve/verdict.sock
-       • Receives cookie from QML agent (sent after connection)
-       • Waits for verdict "OK" / "DENY"
-       • Exits 0 (approve) or 1 (deny)
-       │
-       ▼ (exit code)
-7. PAM: sufficient → success → skip pam_unix
-       │
-       ▼
-8. polkit-agent-helper-1
-       • PAM succeeded → calls polkitd: AuthenticationAgentResponse2(cookie)
-       • COOKIE returned to polkitd
-       │
-       ▼
-9. polkitd: cookie matches pending request → grants authorization
+agent -> gate   COOKIE <cookie>   right after accept   (cookie: 1..256 printable, no spaces)
+             |  DENY -            no active/unattached flow
+agent -> gate   OK <cookie>       user clicked Approve        -> gate exit 0
+             |  DENY <cookie>     user clicked Reject/timeout -> gate exit 1
+anything else, EOF, timeout, bad peer, bad dir                -> gate exit 2
 ```
 
-**The cookie never touches PAM.** It flows:
-```
-polkitd → QML Agent (D-Bus) → [user decision] → approve-gate (socket) → PAM (exit code) → polkit-agent-helper-1 → polkitd (D-Bus)
-```
+The gate **never exits 0** except for an exact `OK <cookie>` matching its `COOKIE` line.
+Gate argv (from the root-owned PAM file): `--socket PATH`, `--timeout SECS` (1..600,
+default 70; the agent's own decision timer is 60s so the agent always decides first).
 
-### Components
+## Components
 
 | File | Role |
-|------|------|
-| `manifest.json` | `service` plugin, `keepLoaded: true`, capability `authentication` |
-| `PolkitAgent.qml` | cloned from `omarchy.polkit`, card gains Approve/Reject, `SocketServer` for verdicts |
-| `gate/approve-gate` | `pam_exec` helper: socket client, blocks for verdict, exits 0/1 |
-| `install-pam.sh` | idempotent insert of the `pam_exec` line, with backup |
+|---|---|
+| `gate/` (Rust, `nix` only, pinned + `Cargo.lock`) | `approve-gate`: `pam_exec` helper |
+| `PolkitAgent.qml` | service: socket server, toast, approve/reject, password fallback |
+| `BarWidget.qml` | padlock while a request is active (display only) |
+| `manifest.json` | `nick.approve-gate`, kinds `service` + `bar-widget` |
+| `install-pam.sh` | add/remove the PAM rule in `/etc/pam.d/polkit-1` only |
+| `build-gate.sh` | build and install the gate root-owned |
+| `test/` | gate integration test (mock agent), installer test (fixtures) |
 
-### Security model
+Agent D-Bus path is `/org/omarchy/ApproveGateAgent` (the stock agent owns
+`/org/omarchy/PolkitAgent`; one agent per session, so the stock plugin must be disabled).
 
-- **Cookie is the authoritative request ID** — generated by polkitd, only delivered to registered agent via D-Bus.
-- **Socket in `$XDG_RUNTIME_DIR/omarchy-approve/` (0700 dir, 0600 socket)** — other users/processes cannot connect.
-- **`SO_PEERCRED` in approve-gate (Rust)** — verifies server is your shell (same uid, expected exe path).
-- **One connection per cookie** (QML rejects subsequent) — race prevented because approve-gate connects immediately when pam_exec runs.
-- **Gate fails closed** (timeout, no socket, bad peer, malformed verdict → exit 2 → PAM falls through to password/fingerprint).
-- **No password stored anywhere**. No polkit rule installed. No cached auth.
+## Security model (honest version)
 
-### Show real command
+- Approval **is** authentication here. Anything running as your user that can reach the
+  socket and speak the protocol can approve its own request. The directory is `0700`, the
+  gate checks the directory (real dir, owned by you, no group/other bits) and `SO_PEERCRED`
+  (server uid == your uid). That stops other users and stale/foreign sockets, **not**
+  hostile code running as you. Same exposure as holding a password in the shell, minus a
+  stored secret. This protects against accidents and ordinary misbehaving agents, not an
+  adversarial same-user process. (A FIDO tap would add a factor a process cannot fake.)
+- Plugins run unsandboxed inside `omarchy-shell`; this one can approve root actions. Review
+  the code before `omarchy plugin enable` (Omarchy lands plugins disabled for this reason).
+- Third-party plugins cannot hold the `authentication` capability (the host stamps it only
+  from trusted first-party manifests), so enabling this does not auto-disable the stock
+  agent. Disable `omarchy.polkit` yourself.
+- No keyboard approve: the toast only takes keyboard focus while a password is being typed,
+  and Approve is click-only (+600ms arming delay), so a stray Enter or a click aimed at the
+  window underneath cannot approve. Esc (rejects) is the only key binding.
+- The gate runs as your uid, not root (`pam_exec` uses the real uid unless `seteuid`).
+  It is root-owned and not user-writable (`build-gate.sh`), since it runs inside PAM.
+- Every failure path is non-zero and falls through to the next factor.
+- sudo is **not** covered: it does not go through the polkit agent (no flow, no command).
 
-Parse `flow.message` / `supplementaryMessage`, reuse `PolkitModel.promptProgram` and `requester.py` from stock plugin.
+## What happens when...
 
-## Risks to validate on a real Omarchy machine
+| Situation | Result |
+|---|---|
+| Approve clicked | `OK`, gate 0, request granted |
+| Reject / Esc / 60s timeout | `DENY`, gate 1, flow cancelled, toast closes |
+| Shell not running / socket missing | gate exits 2 instantly, PAM falls through to fingerprint/password; stock-like password field appears in our toast if our agent is the registered one |
+| Gate binary missing | `install-pam.sh` refuses; if removed later, pam_exec errors -> falls through |
+| Another connection mid-request | gets `DENY -` |
+| polkitd/app cancels the request | agent sends `DENY` to the gate and closes it; gate exits immediately (no orphan until timeout) |
+| Fingerprint/FIDO line sits above ours | Omarchy inserts those at line 1; they get first go, ours is next. Toast shows "waiting for gate" until PAM reaches us. Fine, we are `sufficient` |
+| Omarchy fingerprint/FIDO enable/disable | its seds only touch `pam_fprintd`/`pam_u2f`/laptop-closed lines; our two lines survive |
 
-1. **Helper sandbox.** `polkit-agent-helper-1` may run socket-activated in a restricted
-   systemd sandbox. The gate might not reach `$XDG_RUNTIME_DIR`. May need a drop-in
-   override or a system-level socket (`/run/omarchy-approve/`).
-2. **PAM order** against Omarchy's `pam_fprintd` / `pam_u2f` lines in `polkit-1`
-   (`omarchy-apply-fingerprint-pam` rewrites this file; our line must survive it).
-3. **Concurrent requests**: queue cards; verdicts keyed by cookie.
-4. **Agent registration**: disable `omarchy.polkit` when enabling this plugin.
+## Install
 
-## Fallback (B): stored password window
+```sh
+./build-gate.sh                              # builds, installs /usr/local/libexec/approve-gate (root:root)
+omarchy plugin add <this repo> && omarchy plugin disable omarchy.polkit && omarchy plugin enable nick.approve-gate
+sudo -s                                      # keep a root shell open while testing
+sudo ./install-pam.sh                        # adds the rule (backup: polkit-1.pre-approve-gate)
+pkexec true                                  # should show the toast
+sudo ./install-pam.sh uninstall              # exact undo
+```
 
-If the sandbox blocks the gate: prompt once, hold the password in the agent for a TTL
-(zeroed on expiry/lock/suspend), and on Approve call `flow.submit(stored)` on each new
-flow. No PAM or polkit changes. Cost: secret lives in the shell process.
+## Not yet verified (needs a live Omarchy session)
+
+Verified here: gate behaviour (26 integration scenarios incl. `SO_PEERCRED`, 5 unit tests),
+installer on fixtures, QML parses, and every Quickshell/Omarchy API name used was checked
+against the actual sources. **Not** run end to end:
+
+1. Whether `polkit-agent-helper-1`'s systemd sandbox (when socket-activated) lets the gate
+   reach `/run/user/<uid>/`. If not: drop-in override or a system socket path.
+2. QML runtime behaviour in the real shell (toast placement under the bar, theming keys
+   `Commons.Color.polkit.*`, `BorderSurface` insets, `Quickshell.env`).
+3. BarWidget reaching its own service via `firstPartyServiceFor` (degrades to hidden).
+4. Quickshell calling `flow.cancelAuthenticationRequest()` when the gate is mid-PAM.
+
+## Fallback (B): stored-password window
+
+If the helper sandbox blocks the gate: prompt once, hold the password in the agent for a
+short TTL (zeroed on expiry/lock/suspend), `flow.submit(stored)` on Approve. No PAM changes.
+Cost: the secret lives in the shell process.
 
 ## Rejected
 
-- Polkit caching rule: defeats the dialog (see above).
-- `polkit.spawn()` approval helper in a rule: runs as polkitd, outside the user session,
-  and blocks polkitd.
-- **Nonce**: redundant — cookie + socket permissions + SO_PEERCRED + one-connection-per-cookie provide sufficient binding.
+- Polkit auth-caching rule (`AUTH_ADMIN_KEEP`): a warm cache means polkitd never calls the
+  agent, so no dialog. `sudo-proxy/docs/pkexec.md`: "no middle ground in polkit".
+- `polkit.spawn()` approval helper in a rule: runs as polkitd, outside the session, blocks polkitd.
+- Broker daemon (root executes commands): only covers routed commands, adds a root daemon.
+- Nonce: cookie echo + `0700` dir + `SO_PEERCRED` + one gate per flow is equivalent.
+- `expose_authtok`: makes pam_exec demand a password, defeating the point.
 
 ## References
 
 - Stock agent: `omacom/omarchy` `shell/plugins/polkit/` (quattro)
-- Quickshell `Services.Polkit`: `src/services/polkit/flow.cpp`, `session.cpp`
-- `tarides/sudo-proxy/docs/pkexec.md`
-- `Jackman3005/sudo-touch-dialog` (sudo analogue: cached / yubikey / password states)
+- Quickshell `Services.Polkit` (`flow.cpp`, `agentimpl.cpp`) and `Io` (`socket.cpp`)
+- polkit `src/polkitagent/polkitagenthelper-pam.c` (env cleared, cookie via stdin)
+- `pam_exec(8)`: real uid by default; exports only PAM_RHOST/RUSER/SERVICE/TTY/USER/TYPE
+- `tarides/sudo-proxy/docs/pkexec.md`, `Jackman3005/sudo-touch-dialog`
