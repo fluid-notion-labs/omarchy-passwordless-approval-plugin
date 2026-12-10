@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "nick.approve-gate",
+  "name": "Approve Gate",
+  "version": "0.1.0",
+  "author": "nick",
+  "description": "Approve/Reject every privileged request, no password re-entry",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "PolkitAgent.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Approve Gate",
+    "description": "Shows pending authentication requests",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

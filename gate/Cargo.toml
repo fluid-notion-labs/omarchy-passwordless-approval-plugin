@@ -1,0 +1,15 @@
+[package]
+name = "approve-gate"
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+strip = true
+lto = true
+panic = "abort"
+codegen-units = 1
+
+[dependencies]
+nix = "0.28"
+socket2 = "0.5"
+uuid = { version = "1.8", features = ["v4", "fast-rng"] }
