@@ -1,333 +1,99 @@
-# Omarchy Polkit Agent: Password Once, Then Approve/Reject
+# Omarchy approval agent: approve/reject every privileged request, no password re-entry
 
 ## Goal
 
-Design a custom Omarchy polkit agent plugin that:
-1. Asks for password **once per login session** (or configurable window)
-2. Shows **Approve / Reject dialog for every privileged request** thereafter
-3. No password re-entry until session ends or window expires
+A polkit agent plugin for Omarchy (Quickshell) that shows an **Approve / Reject**
+card with the command details for **every** privileged request, without asking
+for the password each time.
 
-## Architecture
+## Why the first design was dropped
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│  Polkit Rule (AUTH_ADMIN_KEEP_SESSION)                          │
-│  /etc/polkit-1/rules.d/50-session-auth.rules                   │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │
-                           ▼
-┌─────────────────────────────────────────────────────────────────┐
-│  Custom Polkit Agent (replaces omarchy.polkit)                  │
-│  kinds: ["service"]                                             │
-│  Entry: PolkitAgent.qml                                         │
-│                                                                  │
-│  on authenticationRequestStarted:                               │
-│    if flow.isResponseRequired:  # First request in session      │
-│        show: Password field + [Approve] [Reject]                │
-│        on Approve: flow.submit(password)                        │
-│    else:  # Cached auth                                         │
-│        show: Command details + [Approve] [Reject] (NO password) │
-│        on Approve: flow.submit("")  // empty works when cached  │
-│        on Reject: flow.cancelAuthenticationRequest()            │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │
-                           ▼
-┌─────────────────────────────────────────────────────────────────┐
-│  Bar Widget (optional, kind: "bar-widget")                      │
-│  Entry: BarWidget.qml                                           │
-│  Shows: 🔒 count of pending requests                            │
-│  Click → Panel with list, per-request Approve/Reject            │
-└─────────────────────────────────────────────────────────────────┘
-```
+The first draft cached auth with a polkit rule and then expected a dialog per request.
+That cannot work:
 
-## Polkit Rule
+- A warm polkit cache (`AUTH_ADMIN_KEEP`, ~5 min, not rule-configurable) means polkitd
+  grants the request **without calling the agent**. No request, no dialog.
+  `tarides/sudo-proxy/docs/pkexec.md` says the same: "no middle ground in polkit".
+- `AUTH_ADMIN_KEEP_SESSION` and the `{retain_authorization, timeout}` return object are
+  not part of the documented rules API.
+- `flow.isResponseRequired == false` does **not** mean "cached". In the stock
+  `omarchy.polkit` agent it means PAM is waiting on a non-text factor (fingerprint).
+- "Cookie is per-request, so replaying a password fails" was wrong:
+  `AuthFlow::submit()` -> `polkit_agent_session_respond()` on a session created for that
+  flow. Replay into each new flow is how any agent works.
 
-```javascript
-// /etc/polkit-1/rules.d/50-session-auth.rules
-polkit.addRule(function(action, subject) {
-    if (subject.active && subject.local && subject.user == "youruser") {
-        // Cache authentication for entire login session
-        return polkit.Result.AUTH_ADMIN_KEEP_SESSION;
-    }
-});
-```
+## Chosen design (A): approval as a PAM factor
 
-**Requires polkit ≥ 0.119** (has `AUTH_ADMIN_KEEP_SESSION`). Fallback for older:
-```javascript
-// Long timeout fallback (~8 hours)
-polkit.addRule(function(action, subject) {
-    if (subject.active && subject.local && subject.user == "youruser") {
-        return {
-            result: polkit.Result.AUTH_ADMIN_KEEP,
-            retain_authorization: true,
-            timeout: 28800000  // milliseconds
-        };
-    }
-});
-```
-
-## Quickshell PolkitAgent API
-
-| Property | Meaning | Your Handling |
-|----------|---------|---------------|
-| `polkitAgent.isActive` | Request queued/processing | **Always show dialog** |
-| `flow.isResponseRequired` | Password needed (first time) | Show password field + Approve/Reject |
-| `flow.isResponseRequired === false` | Cached auth | **Hide password, show only Approve/Reject** |
-| `flow.submit("")` | Empty string | Works when cached — polkit ignores password |
-| `flow.actionId` | Action being authorized | Display to user (e.g., `org.freedesktop.policykit.exec`) |
-| `flow.message` | Main message | "Authentication required to run..." |
-| `flow.supplementaryMessage` | Extra detail | Often contains the actual command |
-| `flow.cookie` | Unique per request | For tracking/debugging |
-
-## Minimal PolkitAgent.qml
-
-```qml
-// PolkitAgent.qml
-import QtQuick
-import Quickshell.Services.Polkit
-import qs.Ui
-
-Item {
-    id: root
-    property bool closing: false
-    property bool needsPassword: false
-
-    PolkitAgent {
-        id: polkitAgent
-        path: "/org/omarchy/PolkitAgent"
-
-        onAuthenticationRequestStarted: {
-            closing = false
-            passwordInput.text = ""
-            syncFromFlow()
-        }
-        onIsActiveChanged: {
-            if (isActive) syncFromFlow()
-            else if (!closing) resetSnapshot()
-        }
-    }
-
-    function syncFromFlow() {
-        var flow = polkitAgent.flow
-        if (!flow) return
-        needsPassword = flow.isResponseRequired
-        // Update UI: show/hide password field based on needsPassword
-    }
-
-    function resetSnapshot() {
-        needsPassword = false
-        passwordInput.text = ""
-    }
-
-    function onApprove() {
-        var flow = polkitAgent.flow
-        if (!flow) return
-        flow.submit(needsPassword ? passwordInput.text : "")
-    }
-
-    function onReject() {
-        polkitAgent.flow?.cancelAuthenticationRequest()
-    }
-
-    PanelWindow {
-        id: panel
-        visible: polkitAgent.isActive || closing
-        anchors { top: true; bottom: true; left: true; right: true }
-        color: "transparent"
-        WlrLayershell.namespace: "omarchy-polkit-approve"
-        WlrLayershell.layer: WlrLayer.Overlay
-        WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
-
-        Rectangle { anchors.fill: parent; color: "#000000cc" }
-
-        BorderSurface {
-            id: card
-            anchors.centerIn: parent
-            width: 400
-            padding: 24
-            radius: 12
-
-            Column {
-                spacing: 16
-                Text { text: polkitAgent.flow?.message || "Authentication Required"; font.bold: true; font.pixelSize: 16; wrapMode: Text.Wrap }
-                Text { text: polkitAgent.flow?.supplementaryMessage || ""; wrapMode: Text.Wrap; color: "#888" }
-
-                TextInput {
-                    id: passwordInput
-                    visible: needsPassword
-                    echoMode: TextInput.Password
-                    placeholderText: "Password (once per session)"
-                    Layout.fillWidth: true
-                }
-
-                Row {
-                    spacing: 12
-                    Layout.fillWidth: true
-                    Button {
-                        text: "Approve"
-                        Layout.fillWidth: true
-                        onClicked: root.onApprove()
-                    }
-                    Button {
-                        text: "Reject"
-                        Layout.fillWidth: true
-                        onClicked: root.onReject()
-                    }
-                }
-            }
-        }
-    }
-}
-```
-
-## Plugin Structure
+Polkit stays in the loop and asks every time. The approval click *is* the factor.
 
 ```
-~/.config/omarchy/plugins/yourname.polkit-approve/
-├── manifest.json
-├── PolkitAgent.qml          # service entry point
-├── BarWidget.qml            # bar-widget entry point (optional)
-├── install-rule.sh          # installs polkit rule
-└── i18n/
-    └── en_US.ts
+ pkexec / app
+     |
+ polkitd --(no cache, always asks)--> Quickshell agent (this plugin)
+                                          |  flow active, isResponseRequired=false
+                                          |  card: command + [Approve] [Reject]
+     polkit-agent-helper-1 (setuid root)  |
+     PAM: /etc/pam.d/polkit-1             |
+       auth sufficient pam_exec.so quiet /usr/local/libexec/approve-gate
+                |                         |
+                +---- unix socket <-------+  Approve -> "ok" ; Reject -> cancelAuthenticationRequest()
 ```
 
-### manifest.json
+1. `approve-gate` (run by `pam_exec`, as root) connects to a socket owned by the user's
+   shell and blocks for a verdict, with a timeout. Exit 0 on approve, non-zero otherwise
+   so PAM falls through to the next factor (password / fingerprint).
+2. The plugin shows the card whenever `polkitAgent.isActive`. If PAM falls through and
+   `isResponseRequired` becomes true, it reveals a password field (same as stock).
+3. Reject calls `flow.cancelAuthenticationRequest()`.
+4. No polkit rule is installed. No password is stored anywhere.
 
-```json
-{
-  "schemaVersion": 1,
-  "id": "yourname.polkit-approve",
-  "name": "Polkit Approve",
-  "version": "1.0.0",
-  "author": "yourname",
-  "description": "Password once per session, then approve/reject every request",
-  "kinds": ["service", "bar-widget"],
-  "entryPoints": {
-    "service": "PolkitAgent.qml",
-    "barWidget": "BarWidget.qml"
-  },
-  "barWidget": {
-    "displayName": "Polkit Approve",
-    "description": "Shows pending authentication requests",
-    "category": "System",
-    "allowMultiple": false,
-    "defaultSection": "right"
-  }
-}
-```
+### Components
 
-## BarWidget.qml (Optional)
+| File | Role |
+|------|------|
+| `manifest.json` | `service` plugin, `keepLoaded: true`, capability `authentication` |
+| `PolkitAgent.qml` | cloned from `omarchy.polkit`, card gains Approve/Reject |
+| `gate/approve-gate` | `pam_exec` helper: socket client, blocks for verdict |
+| `gate/verdict-socket` (in QML via `SocketServer`) | per-request verdict channel |
+| `install-pam.sh` | idempotent insert of the `pam_exec` line, with backup |
 
-```qml
-// BarWidget.qml
-import QtQuick
-import qs.Ui
-import qs.Commons
+### Security model (be honest about it)
 
-BarWidget {
-    id: root
-    moduleName: "yourname.polkit-approve"
-    implicitWidth: button.implicitWidth
-    implicitHeight: button.implicitHeight
+- Approval is authentication here: anything running as the user that can reach the
+  verdict socket can approve. Mitigate with a socket under `$XDG_RUNTIME_DIR` (0600),
+  `SO_PEERCRED` check on the shell's uid/exe, and a per-request nonce tied to the flow
+  `cookie`.
+- A same-uid attacker can still ptrace/inject into the shell. Same exposure as holding
+  a password in the shell (option B). Not worse, no stored secret.
+- Gate must fail closed (timeout, no socket, bad nonce -> exit non-zero).
+- Show the real command: parse `flow.message` / `supplementaryMessage`, reuse
+  `PolkitModel.promptProgram` and `requester.py` from the stock plugin.
 
-    property int pendingCount: 0
+## Risks to validate on a real Omarchy machine
 
-    WidgetButton {
-        id: button
-        anchors.fill: parent
-        bar: root.bar
-        text: pendingCount > 0 ? "🔒 " + pendingCount : "🔓"
-        tooltipText: pendingCount > 0 ? qsTr("%1 pending requests").arg(pendingCount) : qsTr("No pending requests")
-        active: pendingCount > 0
+1. **Helper sandbox.** `polkit-agent-helper-1` may run socket-activated in a restricted
+   systemd sandbox. The gate might not reach `$XDG_RUNTIME_DIR`. May need a drop-in
+   override or a system-level socket (`/run/omarchy-approve/`).
+2. **PAM order** against Omarchy's `pam_fprintd` / `pam_u2f` lines in `polkit-1`
+   (`omarchy-apply-fingerprint-pam` rewrites this file; our line must survive it).
+3. **Concurrent requests**: queue cards; verdicts keyed by cookie.
+4. **Agent registration**: disable `omarchy.polkit` when enabling this plugin.
 
-        onPressed: function(mouseButton) {
-            if (mouseButton === Qt.LeftButton) {
-                root.bar.run("omarchy-shell shell summon yourname.polkit-approve-panel")
-            }
-        }
-    }
+## Fallback (B): stored password window
 
-    // Listen to polkit agent for pending count (via service or shared state)
-    Connections {
-        target: root.bar.shell.serviceFor("yourname.polkit-approve")
-        function onPendingChanged(count) { root.pendingCount = count }
-    }
-}
-```
+If the sandbox blocks the gate: prompt once, hold the password in the agent for a TTL
+(zeroed on expiry/lock/suspend), and on Approve call `flow.submit(stored)` on each new
+flow. No PAM or polkit changes. Cost: secret lives in the shell process.
 
-## Panel for Bar Widget (Optional)
+## Rejected
 
-Separate panel plugin (`kind: "panel"`) with `open(payloadJson)` / `close()` showing list of pending requests with per-request Approve/Reject.
-
-## Install & Enable
-
-```bash
-# Clone plugin
-git clone <repo> ~/.config/omarchy/plugins/yourname.polkit-approve
-
-# Install polkit rule (requires sudo once)
-~/.config/omarchy/plugins/yourname.polkit-approve/install-rule.sh
-
-# Validate & enable
-omarchy plugin validate ~/.config/omarchy/plugins/yourname.polkit-approve
-omarchy plugin enable yourname.polkit-approve
-
-# Disable built-in polkit agent
-omarchy plugin disable omarchy.polkit
-
-# Restart shell
-omarchy restart shell
-```
-
-## install-rule.sh
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-RULE_FILE="/etc/polkit-1/rules.d/50-session-auth.rules"
-cat <<'EOF' | sudo tee "$RULE_FILE" >/dev/null
-polkit.addRule(function(action, subject) {
-    if (subject.active && subject.local && subject.user == "youruser") {
-        return polkit.Result.AUTH_ADMIN_KEEP_SESSION;
-    }
-});
-EOF
-echo "Installed $RULE_FILE"
-echo "polkitd will auto-reload (no restart needed)"
-```
-
-## Key Insights from Research
-
-### What Works (Native Polkit Design)
-- `AUTH_ADMIN_KEEP_SESSION` caches credentials until logout
-- Custom agent receives **every request** (`isActive = true`)
-- `isResponseRequired` tells you if password needed
-- `submit("")` works when cached — no credential passing needed
-
-### What Doesn't Work (Credential Passing)
-| Approach | Why It Fails |
-|----------|--------------|
-| Store password, replay later | Each request has unique `cookie`; agent can't call `AuthenticationAgentResponse2` directly (requires setuid helper) |
-| Pass cookie between requests | Cookie is per-request; polkitd issues new one each time |
-| Programmatic PAM injection | Agent runs PAM via `/run/polkit/agent-helper.socket` (setuid root); no API to inject credentials |
-| Keyring/secret service | Only works for `sudo -A` / `SSH_ASKPASS`, not polkit |
-
-### Existing Omarchy Plugins Using Similar Patterns
-
-| Plugin | Pattern |
-|--------|---------|
-| **omasudo** | Custom polkit agent + verdict cache (10 min); shows dialog with SAFE/CAUTION/DANGEROUS |
-| **onceroot** | Bar widget → approve opens **Omarchy's native polkit dialog** (uses polkit cache) |
-| **omarchy-agent-sudo** | Separate broker daemon (passwordless sudo for broker only); phone/code opens time window |
-| **sudo-popup** | Floating window with explicit "Run as root? [y/N]" every time; uses plain `sudo` |
+- Polkit caching rule: defeats the dialog (see above).
+- `polkit.spawn()` approval helper in a rule: runs as polkitd, outside the user session,
+  and blocks polkitd.
 
 ## References
 
-- [Quickshell PolkitAgent API](https://quickshell.org/docs/v0.3.2/types/Quickshell.Services.Polkit/PolkitAgent/)
-- [Quickshell AuthFlow API](https://quickshell.org/docs/v0.3.2/types/Quickshell.Services.Polkit/AuthFlow/)
-- [polkit Authentication Agents](https://freedesktop.org/software/polkit/docs/latest/polkit-agents.html)
-- [Omarchy Plugin Development](https://plugins.omarchy.org/develop.html)
-- [Omarchy Shell Plugin Contract](https://github.com/omacom/omarchy/blob/quattro/shell/plugins/README.md)
-- [sudo-proxy pkexec mode docs](https://github.com/tarides/sudo-proxy/blob/main/docs/pkexec.md) — explains polkit caching limitation
+- Stock agent: `omacom/omarchy` `shell/plugins/polkit/` (quattro)
+- Quickshell `Services.Polkit`: `src/services/polkit/flow.cpp`, `session.cpp`
+- `tarides/sudo-proxy/docs/pkexec.md`
+- `Jackman3005/sudo-touch-dialog` (sudo analogue: cached / yubikey / password states)
