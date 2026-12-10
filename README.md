@@ -1,0 +1,1 @@
+# Omarchy passwordless approval plugin
