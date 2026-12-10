@@ -13,6 +13,7 @@ import Quickshell.Services.Polkit
 import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
+import QtQuick.Controls as QQC
 import qs.Ui
 
 Item {
@@ -59,6 +60,17 @@ Item {
   property bool socketDirReady: false
 
   readonly property bool dialogVisible: polkitAgent.isActive && !dismissed
+
+  // Requests waiting behind the active one. Needs a Quickshell whose PolkitAgent has `queue`;
+  // on one without it this stays empty and the list is hidden (one request at a time).
+  readonly property var queued: polkitAgent.queue ? polkitAgent.queue.values : []
+
+  // Filled by the shell from this plugin's entry in shell.json, e.g. { "id": "nick.approve-gate", "maxQueueRows": 6 }.
+  property var settings: ({})
+  readonly property int maxQueueRows: Math.max(1, Math.floor(Number(settings && settings.maxQueueRows) || 4))
+  readonly property int queueRowHeight: Style.space(26)
+  readonly property int queueRowSpacing: Style.space(6)
+  readonly property int queuedCount: queued ? queued.length : 0
   readonly property bool canApprove: gate !== null && armed && !decided && !responseRequired
   readonly property string heading: singleLine(currentMessage) !== "" ? singleLine(currentMessage) : "Authentication required"
   readonly property string statusText: {
@@ -436,6 +448,76 @@ Item {
               anchors.fill: parent
               cursorShape: Qt.PointingHandCursor
               onClicked: root.reject()
+            }
+          }
+        }
+
+        Column {
+          id: queueList
+          width: col.width
+          spacing: Style.space(6)
+          visible: root.queuedCount > 0 && !root.responseRequired
+
+          Text {
+            text: "Waiting (" + root.queuedCount + ")"
+            color: root.foreground
+            opacity: 0.7
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+
+          ListView {
+            id: queueView
+            width: queueList.width
+            height: Math.min(contentHeight, root.maxQueueRows * root.queueRowHeight + (root.maxQueueRows - 1) * root.queueRowSpacing)
+            clip: true
+            spacing: root.queueRowSpacing
+            model: root.queued
+            interactive: contentHeight > height
+            boundsBehavior: Flickable.StopAtBounds
+            QQC.ScrollBar.vertical: QQC.ScrollBar {
+              policy: queueView.contentHeight > queueView.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
+            }
+
+            delegate: Row {
+              id: queuedRow
+              required property var modelData
+              width: queueView.width - Style.space(12)
+              height: root.queueRowHeight
+              spacing: Style.space(8)
+
+              Text {
+                width: queuedRow.width - denyBtn.width - queuedRow.spacing
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.singleLine(queuedRow.modelData.message) !== "" ? root.singleLine(queuedRow.modelData.message) : "Authentication required"
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+
+              Rectangle {
+                id: denyBtn
+                width: Style.space(64)
+                height: root.queueRowHeight
+                radius: root.cornerRadius
+                color: "transparent"
+                border.width: 1
+                border.color: root.errorText
+                Text {
+                  anchors.centerIn: parent
+                  text: "Deny"
+                  color: root.errorText
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: queuedRow.modelData.deny()
+                }
+              }
             }
           }
         }
