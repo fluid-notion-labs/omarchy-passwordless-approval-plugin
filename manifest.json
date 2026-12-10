@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "nick.approve-gate",
   "name": "Approve Gate",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "nick",
-  "description": "Approve/Reject every privileged request, no password re-entry",
+  "description": "Approve/Reject toast for polkit requests (no password re-entry). Replaces the stock polkit agent; disable omarchy.polkit first.",
   "kinds": [
     "service",
     "bar-widget"
@@ -16,9 +16,8 @@
   },
   "barWidget": {
     "displayName": "Approve Gate",
-    "description": "Shows pending authentication requests",
+    "description": "Padlock shown while a privileged request awaits approval",
     "category": "System",
-    "allowMultiple": false,
-    "defaultSection": "right"
+    "allowMultiple": false
   }
 }

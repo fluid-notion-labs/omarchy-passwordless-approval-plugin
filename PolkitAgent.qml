@@ -1,277 +1,445 @@
-// PolkitAgent.qml - Approve Gate Polkit Agent
+// PolkitAgent.qml - Approve Gate polkit agent (service entry point)
+//
+// Flow (see DESIGN.md): polkitd hands us a request (flow.cookie). Quickshell starts the
+// PAM session right away, which runs /usr/local/libexec/approve-gate; the gate connects
+// to our socket and we answer with `COOKIE <cookie>`. The user clicks Approve/Reject and
+// we send `OK <cookie>` / `DENY <cookie>`. The gate's exit code is the PAM result.
+// Quickshell serialises requests, so the gate that connects always belongs to the
+// current polkitAgent.flow.
 import QtQuick
 import Quickshell
+import Quickshell.Io
 import Quickshell.Services.Polkit
 import Quickshell.Wayland
-import QtNetwork
-import qs.Ui
 import qs.Commons
 import qs.Commons as Commons
-import "PolkitModel.js" as PolkitModel
+import qs.Ui
 
 Item {
-    id: root
-    property string fontFamily: Style.font.menuFamily
-    property color accent: Commons.Color.polkit.accent
-    property color background: Commons.Color.polkit.background
-    property color foreground: Commons.Color.polkit.text
-    property color border: Commons.Color.polkit.border
-    property color borderError: Commons.Color.polkit.borderError
-    property var borderSpec: Border.surfaceSpec("polkit", errorFlash ? "border-error" : "border", errorFlash ? borderError : border, Math.max(1, Style.space(2)), "border-alpha")
-    property color scrim: Commons.Color.polkit.scrim
-    readonly property int cornerRadius: Style.cornerRadius
-    property int contentMargin: Style.spacing.panelPadding
-    property int fieldHeight: Math.max(Style.space(42), Style.spacing.controlHeight)
+  id: root
 
-    property bool closing: false
-    property bool submitted: false
-    property string currentMessage: ""
-    property string currentPrompt: ""
-    property string currentSupplementary: ""
-    property bool responseRequired: false
-    property bool responseVisible: false
-    property bool failed: false
-    property bool errorFlash: false
-    property bool fingerprintConfigured: false
-    property bool laptopClosed: false
-    property int shakeOffset: 0
+  // Read by BarWidget.qml.
+  readonly property bool requestActive: polkitAgent.isActive && !dismissed
 
-    property var pendingRequests: ({})
-    property string socketPath: ""
+  property string fontFamily: Style.font.menuFamily
+  property color accent: Commons.Color.polkit.accent
+  property color background: Commons.Color.polkit.background
+  property color foreground: Commons.Color.polkit.text
+  property color border: Commons.Color.polkit.border
+  property color borderError: Commons.Color.polkit.borderError
+  property color errorText: Commons.Color.polkit.textError
+  property var borderSpec: Border.surfaceSpec("polkit", errorFlash ? "border-error" : "border", errorFlash ? borderError : border, Math.max(1, Style.space(2)), "border-alpha")
+  readonly property int cornerRadius: Style.cornerRadius
+  property int contentMargin: Style.spacing.panelPadding
+  property int buttonHeight: Math.max(Style.space(36), Style.spacing.controlHeight)
 
-    readonly property bool dialogVisible: polkitAgent.isActive || closing
+  // Unattended requests are rejected after this long (the gate waits 70s, so we decide first).
+  readonly property int decisionMs: 60000
+  // Ignore clicks for this long after the gate attaches, so a click aimed at the window
+  // underneath cannot land on Approve as the toast appears.
+  readonly property int armMs: 600
 
-    function authorizationLabel(message) {
-        return message ? PolkitModel.authorizationLabel(message, I18n.t) : I18n.t("polkit.authenticationNeeded")
+  property bool dismissed: false
+  property bool decided: false
+  property bool armed: false
+  property bool submitted: false
+  property bool errorFlash: false
+  property string currentMessage: ""
+  property string currentSupplementary: ""
+  property bool responseRequired: false
+  property bool responseVisible: false
+
+  // The gate connection attached to the current flow, and the cookie we told it.
+  property var gate: null
+  property string gateCookie: ""
+
+  readonly property string runtimeDir: String(Quickshell.env("XDG_RUNTIME_DIR") || "")
+  readonly property string socketDir: runtimeDir !== "" ? runtimeDir + "/omarchy-approve" : ""
+  readonly property string socketPath: socketDir !== "" ? socketDir + "/verdict.sock" : ""
+  property bool socketDirReady: false
+
+  readonly property bool dialogVisible: polkitAgent.isActive && !dismissed
+  readonly property bool canApprove: gate !== null && armed && !decided && !responseRequired
+  readonly property string heading: singleLine(currentMessage) !== "" ? singleLine(currentMessage) : "Authentication required"
+  readonly property string statusText: {
+    if (responseRequired) return "Approval gate unavailable. Enter your password:"
+    if (decided) return "Waiting for the system..."
+    if (gate === null) return "Waiting for the approval gate..."
+    return ""
+  }
+
+  function singleLine(text) {
+    return String(text || "").replace(/\s+/g, " ").trim()
+  }
+
+  function resetSnapshot() {
+    currentMessage = ""
+    currentSupplementary = ""
+    responseRequired = false
+    responseVisible = false
+    errorFlash = false
+    submitted = false
+    decided = false
+    armed = false
+    armTimer.stop()
+    decideTimer.stop()
+    passwordInput.text = ""
+  }
+
+  function syncFromFlow() {
+    var flow = polkitAgent.flow
+    if (!flow) return
+    currentMessage = String(flow.message || "")
+    currentSupplementary = String(flow.supplementaryMessage || "")
+    responseRequired = !!flow.isResponseRequired
+    responseVisible = !!flow.responseVisible
+    if (responseRequired) {
+      submitted = false
+      decideTimer.stop() // a person is typing a password; no approval timeout
     }
+  }
 
-    function loadPamConfig(raw) {
-        fingerprintConfigured = PolkitModel.fingerprintConfiguredFromPamConfig(raw)
+  // ---- gate socket -------------------------------------------------------------
+
+  function gateSend(conn, line) {
+    if (!conn || !conn.connected) return
+    conn.write(line + "\n")
+    conn.flush()
+  }
+
+  // Tell the gate "no" and drop it (used whenever a flow ends without our verdict).
+  function releaseGate() {
+    var g = gate
+    gate = null
+    if (g && g.connected) {
+      gateSend(g, "DENY " + (gateCookie !== "" ? gateCookie : "-"))
+      g.connected = false
     }
+    gateCookie = ""
+  }
 
-    function refreshLidState() {
-        if (!laptopClosedProc.running) laptopClosedProc.running = true
+  function onGateConnected(conn) {
+    var flow = polkitAgent.flow
+    var cookie = flow ? String(flow.cookie || "") : ""
+    if (!requestActive || !flow || gate !== null || decided || cookie === "" || /\s/.test(cookie)) {
+      gateSend(conn, "DENY -")
+      conn.connected = false
+      return
     }
+    gate = conn
+    gateCookie = cookie
+    gateSend(conn, "COOKIE " + cookie)
+    armTimer.restart()
+  }
 
-    function resetSnapshot() {
-        currentMessage = ""
-        currentPrompt = ""
-        currentSupplementary = ""
-        responseRequired = false
-        responseVisible = false
-        failed = false
-        errorFlash = false
-        submitted = false
-        passwordInput.text = ""
+  function onGateGone(conn) {
+    if (conn !== gate) return
+    gate = null
+    gateCookie = ""
+    armed = false
+    armTimer.stop()
+  }
+
+  // ---- decisions ---------------------------------------------------------------
+
+  function approve() {
+    var flow = polkitAgent.flow
+    if (!canApprove || !flow) return
+    // The cookie we told the gate must still be this flow's cookie.
+    if (String(flow.cookie || "") !== gateCookie) { reject(); return }
+    decided = true
+    decideTimer.stop()
+    gateSend(gate, "OK " + gateCookie)
+    // No flow.submit(): the gate exits 0, PAM succeeds, and the flow reports success.
+  }
+
+  function reject() {
+    var flow = polkitAgent.flow
+    decideTimer.stop()
+    decided = true
+    releaseGate()
+    if (polkitAgent.isActive) dismissed = true
+    resetSnapshot()
+    if (flow) flow.cancelAuthenticationRequest()
+  }
+
+  function dismissPolkit() {
+    releaseGate()
+    dismissed = true
+    resetSnapshot()
+  }
+
+  function beginFlow() {
+    releaseGate() // a gate left over from the previous request must never carry over
+    dismissed = false
+    decided = false
+    armed = false
+    submitted = false
+    syncFromFlow()
+    if (!responseRequired) decideTimer.restart()
+    Qt.callLater(refocus)
+  }
+
+  function refocus() {
+    if (!dialogVisible) return
+    if (responseRequired) passwordInput.forceActiveFocus()
+    else keyCatcher.forceActiveFocus()
+  }
+
+  function submitResponse() {
+    var flow = polkitAgent.flow
+    if (!flow || !flow.isResponseRequired) return
+    submitted = true
+    errorFlash = false
+    flow.submit(passwordInput.text)
+    passwordInput.text = ""
+  }
+
+  function triggerFailureFeedback() {
+    submitted = false
+    errorFlash = true
+    passwordInput.text = ""
+    errorTimer.restart()
+    Qt.callLater(refocus)
+  }
+
+  // ---- plumbing ----------------------------------------------------------------
+
+  Timer { id: armTimer; interval: root.armMs; repeat: false; onTriggered: root.armed = true }
+  Timer { id: decideTimer; interval: root.decisionMs; repeat: false; onTriggered: if (!root.decided) root.reject() }
+  Timer { id: errorTimer; interval: 1200; repeat: false; onTriggered: root.errorFlash = false }
+
+  // 0700 directory: only our user can reach the socket (the gate also checks this).
+  Process {
+    id: mkdirProc
+    command: ["install", "-d", "-m", "700", root.socketDir]
+    onExited: function(exitCode) { root.socketDirReady = exitCode === 0 }
+  }
+  Component.onCompleted: { if (root.socketDir !== "") mkdirProc.running = true }
+
+  SocketServer {
+    id: server
+    active: root.socketDirReady
+    path: root.socketPath
+    handler: Socket {
+      id: conn
+      parser: SplitParser {
+        splitMarker: "\n"
+        // The gate never sends anything; ignore (and note) whatever arrives.
+        onRead: function(line) { console.warn("approve-gate: unexpected data from gate ignored") }
+      }
+      onConnectionStateChanged: {
+        if (connected) root.onGateConnected(conn)
+        else root.onGateGone(conn)
+      }
     }
+  }
 
-    function syncFromFlow() {
-        var flow = polkitAgent.flow
-        if (!flow) return
-        currentMessage = String(flow.message || "")
-        currentPrompt = String(flow.inputPrompt || "")
-        currentSupplementary = String(flow.supplementaryMessage || "")
-        responseRequired = !!flow.isResponseRequired
-        responseVisible = !!flow.responseVisible
-        failed = !!flow.failed
-        if (responseRequired) submitted = false
+  PolkitAgent {
+    id: polkitAgent
+    path: "/org/omarchy/ApproveGateAgent"
+
+    onAuthenticationRequestStarted: root.beginFlow()
+    onIsActiveChanged: {
+      if (isActive) {
+        root.syncFromFlow()
+      } else {
+        root.releaseGate()
+        root.dismissed = false
+        root.resetSnapshot()
+      }
     }
-
-    function beginFlow() {
-        closeTimer.stop()
-        closing = false
-        submitted = false
-        passwordInput.text = ""
-        refreshLidState()
-        syncFromFlow()
-        Qt.callLater(refocus)
-        if (flow) startApproveGate(flow)
+    onIsRegisteredChanged: {
+      if (isRegistered) console.log("omarchy approve-gate agent registered")
+      else console.warn("omarchy approve-gate agent is not registered; another polkit agent (omarchy.polkit?) may be running")
     }
+  }
 
-    function startApproveGate(flow) {
-        var cookie = flow.cookie
-        if (!cookie) return
-        var nonce = Qt.btoa(Qt.md5(Math.random().toString() + Date.now().toString())).substring(0, 16)
-        if (!verdictServer.listening) {
-            var runtimeDir = Qt.getenv("XDG_RUNTIME_DIR")
-            if (runtimeDir) {
-                socketPath = runtimeDir + "/omarchy-approve/verdict.sock"
-                verdictServer.listen(socketPath)
+  Connections {
+    target: polkitAgent.flow
+
+    function onIsResponseRequiredChanged() {
+      root.syncFromFlow()
+      if (!polkitAgent.flow || !polkitAgent.flow.isResponseRequired) passwordInput.text = ""
+      Qt.callLater(root.refocus)
+    }
+    function onInputPromptChanged() { root.syncFromFlow() }
+    function onResponseVisibleChanged() { root.syncFromFlow() }
+    function onSupplementaryMessageChanged() { root.syncFromFlow() }
+    function onFailedChanged() { root.syncFromFlow() }
+    function onAuthenticationFailed() { root.syncFromFlow(); root.triggerFailureFeedback() }
+    function onAuthenticationSucceeded() { root.dismissPolkit() }
+    function onAuthenticationRequestCancelled() { root.dismissPolkit() }
+  }
+
+  // ---- UI: a compact toast under the bar --------------------------------------------
+
+  PanelWindow {
+    id: panel
+    visible: root.dialogVisible
+    anchors { top: true }
+    margins { top: Style.space(56) }
+    implicitWidth: card.width
+    implicitHeight: card.height
+    color: "transparent"
+    WlrLayershell.namespace: "omarchy-approve-gate"
+    WlrLayershell.layer: WlrLayer.Overlay
+    // Never Exclusive unless a password is being typed: a stray keypress meant for another
+    // window must not be able to approve anything. (Approve is click-only anyway.)
+    WlrLayershell.keyboardFocus: root.responseRequired ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.OnDemand
+    exclusionMode: ExclusionMode.Ignore
+
+    BorderSurface {
+      id: card
+      width: Style.space(420)
+      height: col.implicitHeight + card.contentTopInset + card.contentBottomInset
+      radius: root.cornerRadius
+      color: root.background
+      borderSpec: root.borderSpec
+      padding: root.contentMargin
+
+      Item {
+        id: keyCatcher
+        anchors.fill: parent
+        focus: true
+        Keys.priority: Keys.BeforeItem
+        Keys.onPressed: function(event) {
+          if (event.key === Qt.Key_Escape) { root.reject(); event.accepted = true }
+        }
+      }
+
+      Column {
+        id: col
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.topMargin: card.contentTopInset
+        anchors.leftMargin: card.contentLeftInset
+        anchors.rightMargin: card.contentRightInset
+        spacing: Style.space(10)
+
+        Row {
+          spacing: Style.space(12)
+
+          Text {
+            text: "\uf023"
+            color: root.errorFlash ? root.errorText : root.accent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.iconLarge
+          }
+
+          Column {
+            width: col.width - Style.space(38)
+            spacing: Style.space(4)
+
+            Text {
+              width: parent.width
+              text: root.heading
+              textFormat: Text.PlainText
+              wrapMode: Text.Wrap
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              font.bold: true
             }
+            Text {
+              width: parent.width
+              visible: root.currentSupplementary.length > 0
+              text: root.currentSupplementary
+              textFormat: Text.PlainText
+              wrapMode: Text.Wrap
+              color: root.foreground
+              opacity: 0.7
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+            Text {
+              width: parent.width
+              visible: root.statusText !== ""
+              text: root.statusText
+              textFormat: Text.PlainText
+              wrapMode: Text.Wrap
+              color: root.foreground
+              opacity: 0.7
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+          }
         }
-        pendingRequests[cookie] = { nonce: nonce, socket: null, timer: null, flow: flow }
-        var timer = Qt.createQmlObject('import QtQuick; Timer { interval: 30000; repeat: false; onTriggered: approveGateTimeout(cookie) }', root)
-        timer.running = true
-        pendingRequests[cookie].timer = timer
-    }
 
-    function approveGateTimeout(cookie) {
-        var req = pendingRequests[cookie]
-        if (!req) return
-        if (req.socket) { req.socket.write("DENY" + req.nonce + "\n"); req.socket.disconnectFromServer() }
-        delete pendingRequests[cookie]
-        if (req.flow) req.flow.cancelAuthenticationRequest()
-    }
-
-    function onApprove(cookie) {
-        var req = pendingRequests[cookie]
-        if (!req || !req.socket) return
-        req.socket.write("OK" + req.nonce + "\n")
-        req.socket.disconnectFromServer()
-        if (req.timer) req.timer.stop()
-        delete pendingRequests[cookie]
-        if (req.flow) req.flow.submit("")
-    }
-
-    function onReject(cookie) {
-        var req = pendingRequests[cookie]
-        if (!req || !req.socket) return
-        req.socket.write("DENY" + req.nonce + "\n")
-        req.socket.disconnectFromServer()
-        if (req.timer) req.timer.stop()
-        delete pendingRequests[cookie]
-        if (req.flow) req.flow.cancelAuthenticationRequest()
-    }
-
-    function refocus() {
-        if (!dialogVisible) return
-        if (fingerprintMode) keyCatcher.forceActiveFocus()
-        else passwordInput.forceActiveFocus()
-    }
-
-    function submitResponse() {
-        var flow = polkitAgent.flow
-        if (!flow || !flow.isResponseRequired) return
-        submitted = true
-        errorFlash = false
-        flow.submit(passwordInput.text)
-        passwordInput.text = ""
-        keyCatcher.forceActiveFocus()
-    }
-
-    function cancelRequest() {
-        var flow = polkitAgent.flow
-        passwordInput.text = ""
-        submitted = false
-        closing = true
-        closeTimer.restart()
-        if (flow) flow.cancelAuthenticationRequest()
-    }
-
-    function triggerFailureFeedback() {
-        submitted = false
-        errorFlash = true
-        passwordInput.text = ""
-        errorTimer.restart()
-        shakeAnimation.restart()
-        Qt.callLater(refocus)
-    }
-
-    Timer { id: closeTimer; interval: 300; repeat: false; onTriggered: { closing = false; resetSnapshot() } }
-    Timer { id: errorTimer; interval: 1200; repeat: false; onTriggered: root.errorFlash = false }
-
-    SequentialAnimation {
-        id: shakeAnimation
-        NumberAnimation { target: root; property: "shakeOffset"; to: -10; duration: 50; easing.type: Easing.OutQuad }
-        NumberAnimation { target: root; property: "shakeOffset"; to: 10; duration: 50; easing.type: Easing.OutQuad }
-        NumberAnimation { target: root; property: "shakeOffset"; to: -5; duration: 50; easing.type: Easing.OutQuad }
-        NumberAnimation { target: root; property: "shakeOffset"; to: 5; duration: 50; easing.type: Easing.OutQuad }
-        NumberAnimation { target: root; property: "shakeOffset"; to: 0; duration: 50; easing.type: Easing.OutQuad }
-    }
-
-    FileView { path: "/etc/pam.d/polkit-1"; watchChanges: true; printErrors: false; onLoaded: root.loadPamConfig(text()); onLoadFailed: root.fingerprintConfigured = false; onFileChanged: reload() }
-
-    Process { id: laptopClosedProc; command: ["bash", "-c", "omarchy-hw-laptop-closed && echo closed || echo open"]; stdout: StdioCollector { id: laptopClosedOut; waitForEnd: true }; onExited: root.laptopClosed = String(laptopClosedOut.text || "").trim() === "closed" }
-
-    SocketServer {
-        id: verdictServer
-        onNewConnection: {
-            var socket = verdictServer.nextPendingConnection()
-            socket.readyRead.connect(function() {
-                var data = socket.readAll()
-                var parts = data.split("\0")
-                if (parts.length >= 2) {
-                    var cookie = parts[0]
-                    var nonce = parts[1].trim()
-                    var req = pendingRequests[cookie]
-                    if (req && req.nonce === nonce) {
-                        req.socket = socket
-                        socket.disconnected.connect(function() { if (pendingRequests[cookie] && pendingRequests[cookie].socket === socket) delete pendingRequests[cookie] })
-                    } else { socket.write("DENY" + nonce + "\n"); socket.disconnectFromServer() }
-                }
-            })
+        // Fallback only: shown when PAM falls through to a password (gate not installed, etc.).
+        TextInput {
+          id: passwordInput
+          width: col.width
+          height: root.buttonHeight
+          visible: root.responseRequired
+          verticalAlignment: TextInput.AlignVCenter
+          activeFocusOnPress: true
+          clip: true
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.iconLarge
+          echoMode: root.responseVisible ? TextInput.Normal : TextInput.Password
+          passwordCharacter: "\u2022"
+          color: root.errorFlash ? root.errorText : root.foreground
+          readOnly: root.submitted || root.errorFlash
+          enabled: root.dialogVisible
+          onAccepted: root.submitResponse()
+          Keys.onPressed: function(event) {
+            if (event.key === Qt.Key_Escape) { root.reject(); event.accepted = true }
+          }
         }
-    }
 
-    PolkitAgent { id: polkitAgent; path: "/org/omarchy/PolkitAgent"
-        onAuthenticationRequestStarted: root.beginFlow()
-        onIsActiveChanged: { if (isActive) root.syncFromFlow(); else if (!root.closing) root.resetSnapshot() }
-        onIsRegisteredChanged: { if (isRegistered) console.log("omarchy approve-gate agent registered"); else console.warn("omarchy approve-gate agent is not registered; another agent may be running") }
-    }
+        Row {
+          id: buttons
+          spacing: Style.space(10)
+          visible: !root.responseRequired
 
-    Connections {
-        target: polkitAgent.flow
-        function onIsResponseRequiredChanged() { root.syncFromFlow(); if (!polkitAgent.flow || !polkitAgent.flow.isResponseRequired) passwordInput.text = ""; Qt.callLater(root.refocus) }
-        function onInputPromptChanged() { root.syncFromFlow() }
-        function onResponseVisibleChanged() { root.syncFromFlow() }
-        function onSupplementaryMessageChanged() { root.syncFromFlow() }
-        function onFailedChanged() { root.syncFromFlow() }
-        function onAuthenticationFailed() { root.syncFromFlow(); root.triggerFailureFeedback() }
-        function onAuthenticationSucceeded() { root.closing = true; closeTimer.restart() }
-        function onAuthenticationRequestCancelled() { root.closing = true; closeTimer.restart() }
-    }
-
-    PanelWindow {
-        id: panel
-        visible: root.dialogVisible
-        anchors { top: true; bottom: true; left: true; right: true }
-        color: "transparent"
-        WlrLayershell.namespace: "omarchy-approve-gate"
-        WlrLayershell.layer: WlrLayer.Overlay
-        WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
-        exclusionMode: ExclusionMode.Ignore
-
-        Rectangle { anchors.fill: parent; color: root.scrim }
-        MouseArea { anchors.fill: parent; onClicked: root.refocus() }
-
-        BorderSurface {
-            id: card
-            width: Math.min(Style.space(400), parent.width - Style.gapsOut * 2)
-            height: root.fieldHeight * 3 + root.contentMargin * 2
+          Rectangle {
+            id: approveBtn
+            width: (col.width - buttons.spacing) / 2
+            height: root.buttonHeight
             radius: root.cornerRadius
-            anchors.top: parent.top
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.topMargin: Style.space(80)
-            color: root.background
-            borderSpec: root.borderSpec
-            padding: root.contentMargin
-
-            MouseArea { anchors.fill: parent; onClicked: root.refocus() }
-
-            Item { id: keyCatcher; anchors.fill: parent; focus: true
-                Keys.priority: Keys.BeforeItem
-                Keys.onPressed: function(event) {
-                    if (event.key === Qt.Key_Escape) { root.cancelRequest(); event.accepted = true }
-                    else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { if (root.responseRequired) root.submitResponse(); event.accepted = true }
-                }
+            color: root.accent
+            opacity: root.canApprove ? 1.0 : 0.35
+            Text {
+              anchors.centerIn: parent
+              text: "Approve"
+              color: root.background
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              font.bold: true
             }
-
-            Column { spacing: Style.space(12); anchors.fill: parent
-                Row { spacing: Style.space(12)
-                    Text { text: "\uf023"; color: root.errorFlash ? Commons.Color.polkit.textError : root.accent; font.family: root.fontFamily; font.pixelSize: Style.font.iconLarge }
-                    Column { spacing: 4
-                        Text { text: root.currentMessage || "Authentication Required"; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.body; font.bold: true; wrapMode: Text.Wrap; width: parent.width }
-                        Text { visible: root.currentSupplementary.length > 0; text: root.currentSupplementary; color: root.foreground; opacity: 0.7; font.family: root.fontFamily; font.pixelSize: Style.font.caption; wrapMode: Text.Wrap; width: parent.width }
-                    }
-                }
-
-                TextInput { id: passwordInput; visible: root.responseRequired; echoMode: TextInput.Password; placeholderText: "Password (fallback)"; Layout.fillWidth: true; height: root.fieldHeight; font.family: root.fontFamily; font.pixelSize: Style.font.iconLarge; color: root.errorFlash ? Commons.Color.polkit.textError : root.foreground; selectionColor: Util.alpha(root.accent, 0.45); selectedTextColor: root.foreground; cursorVisible: activeFocus && !root.submitted && !root.errorFlash; readOnly: root.submitted || root.errorFlash; enabled: root.dialogVisible; onAccepted: root.submitResponse(); Keys.onPressed: function(event) { if (event.key === Qt.Key_Escape) { root.cancelRequest(); event.accepted = true } } }
-
-                Row { spacing: Style.space(12); Layout.fillWidth: true
-                    WidgetButton { id: approveBtn; text: "Approve"; Layout.fillWidth: true; height: root.fieldHeight; onClicked: { var flow = polkitAgent.flow; if (flow) root.onApprove(flow.cookie) } }
-                    WidgetButton { id: rejectBtn; text: "Reject"; Layout.fillWidth: true; height: root.fieldHeight; variant: "destructive"; onClicked: { var flow = polkitAgent.flow; if (flow) root.onReject(flow.cookie) } }
-                }
+            MouseArea {
+              anchors.fill: parent
+              enabled: root.canApprove
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.approve()
             }
+          }
+
+          Rectangle {
+            id: rejectBtn
+            width: (col.width - buttons.spacing) / 2
+            height: root.buttonHeight
+            radius: root.cornerRadius
+            color: "transparent"
+            border.width: 1
+            border.color: root.errorText
+            Text {
+              anchors.centerIn: parent
+              text: "Reject"
+              color: root.errorText
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+            }
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.reject()
+            }
+          }
         }
+      }
     }
+  }
 }

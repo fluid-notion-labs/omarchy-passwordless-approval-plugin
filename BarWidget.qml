@@ -1,33 +1,29 @@
-// BarWidget.qml - Approve Gate bar widget
+// BarWidget.qml - padlock shown while a privileged request awaits approval.
+// Display only: the approval itself happens in the toast.
 import QtQuick
 import qs.Ui
 import qs.Commons
 
 BarWidget {
-    id: root
-    moduleName: "nick.approve-gate"
-    implicitWidth: button.implicitWidth
-    implicitHeight: button.implicitHeight
+  id: root
+  moduleName: "nick.approve-gate"
 
-    property int pendingCount: 0
+  // Own-service lookup, same pattern as omarchy.media. Null-safe: if the host does not
+  // hand us the service, the widget simply stays hidden.
+  readonly property var approveService: bar?.shell?.firstPartyServiceFor("nick.approve-gate")
+  readonly property bool pending: !!approveService && !!approveService.requestActive
 
-    WidgetButton {
-        id: button
-        anchors.fill: parent
-        bar: root.bar
-        text: pendingCount > 0 ? "🔒 " + pendingCount : "🔓"
-        tooltipText: pendingCount > 0 ? qsTr("%1 pending requests").arg(pendingCount) : qsTr("No pending requests")
-        active: pendingCount > 0
+  visible: pending
+  implicitWidth: pending ? glyph.implicitWidth + Style.space(14) : 0
+  implicitHeight: barSize
 
-        onPressed: function(mouseButton) {
-            if (mouseButton === Qt.LeftButton) {
-                root.bar.run("omarchy-shell shell summon nick.approve-gate-panel")
-            }
-        }
-    }
-
-    Connections {
-        target: root.bar.shell.serviceFor("nick.approve-gate")
-        function onPendingChanged(count) { root.pendingCount = count }
-    }
+  Text {
+    id: glyph
+    anchors.centerIn: parent
+    textFormat: Text.PlainText
+    text: "\uf023"
+    color: root.bar.barForeground
+    font.family: root.bar.fontFamily
+    font.pixelSize: Style.font.body
+  }
 }
