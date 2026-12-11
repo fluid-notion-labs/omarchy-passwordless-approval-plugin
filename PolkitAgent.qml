@@ -7,15 +7,13 @@
 // Quickshell serialises requests, so the gate that connects always belongs to the
 // current polkitAgent.flow.
 import QtQuick
-import QtQuick.FileIO
 import Quickshell
 import Quickshell.Io
 import Quickshell.Services.Polkit
 import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
-import QtQuick
-import QtQuick.FileIO.Controls as QQC
+import QtQuick.Controls as QQC
 import qs.Ui
 
 Item {
@@ -220,6 +218,12 @@ Item {
     resetSnapshot()
   }
 
+  FileView { id: ctxView; blockLoading: true }
+  Process {
+    id: ctxRemoveProc
+    command: ["rm", "-f", root.socketDir + "/context-newest"]
+  }
+
   function beginFlow() {
     releaseGate() // a gate left over from the previous request must never carry over
     dismissed = false
@@ -227,15 +231,14 @@ Item {
     armed = false
     submitted = false
     // Read context written by pkexec-context wrapper
-    var ctxFile = runtimeDir + "/context-newest"
     var ctx = ""
-    try { ctx = FileIO.readFile(ctxFile) } catch (e) {}
-    if (ctx !== "") {
-      currentContext = ctx
-      FileIO.removeFile(ctxFile)
-    } else {
-      currentContext = ""
+    if (socketDir !== "") {
+      ctxView.path = ""
+      ctxView.path = socketDir + "/context-newest"
+      try { ctx = String(ctxView.text()).trim() } catch (e) {}
     }
+    currentContext = ctx
+    if (ctx !== "") ctxRemoveProc.running = true
     syncFromFlow()
     if (!responseRequired) decideTimer.restart()
     Qt.callLater(refocus)
