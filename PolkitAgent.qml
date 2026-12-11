@@ -186,6 +186,27 @@ Item {
     if (flow) flow.cancelAuthenticationRequest()
   }
 
+  function approveAll() {
+    var flow = polkitAgent.flow
+    if (!canApprove || !flow) return
+    if (String(flow.cookie || "") !== gateCookie) { rejectAll(); return }
+    // Approve the active one
+    gateSend(gate, "OK " + gateCookie)
+    // If there are queued requests, let the next one become active (don't dismiss)
+    decideTimer.stop()
+    // The flow will succeed; queue will shift automatically
+  }
+
+  function rejectAll() {
+    // Deny the active one
+    reject()
+    // Then deny all queued
+    var q = root.queued
+    for (var i = 0; i < q.length; i++) {
+      if (q[i] && typeof q[i].deny === "function") q[i].deny()
+    }
+  }
+
   function dismissPolkit() {
     releaseGate()
     dismissed = true
@@ -418,7 +439,7 @@ Item {
           visible: !root.responseRequired
 
           Rectangle {
-            id: approveBtn
+            id: approveAllBtn
             width: (col.width - buttons.spacing) / 2
             height: root.buttonHeight
             radius: root.cornerRadius
@@ -426,7 +447,7 @@ Item {
             opacity: root.canApprove ? 1.0 : 0.35
             Text {
               anchors.centerIn: parent
-              text: "Approve"
+              text: "Approve All"
               color: root.background
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -436,12 +457,12 @@ Item {
               anchors.fill: parent
               enabled: root.canApprove
               cursorShape: Qt.PointingHandCursor
-              onClicked: root.approve()
+              onClicked: root.approveAll()
             }
           }
 
           Rectangle {
-            id: rejectBtn
+            id: rejectAllBtn
             width: (col.width - buttons.spacing) / 2
             height: root.buttonHeight
             radius: root.cornerRadius
@@ -450,7 +471,7 @@ Item {
             border.color: root.errorText
             Text {
               anchors.centerIn: parent
-              text: "Reject"
+              text: "Reject All"
               color: root.errorText
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -458,7 +479,7 @@ Item {
             MouseArea {
               anchors.fill: parent
               cursorShape: Qt.PointingHandCursor
-              onClicked: root.reject()
+              onClicked: root.rejectAll()
             }
           }
         }
