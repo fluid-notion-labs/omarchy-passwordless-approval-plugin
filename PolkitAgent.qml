@@ -182,6 +182,7 @@ Item {
   }
 
   function reject() {
+    approveAllMode = false
     var flow = polkitAgent.flow
     decideTimer.stop()
     decided = true
@@ -191,25 +192,26 @@ Item {
     if (flow) flow.cancelAuthenticationRequest()
   }
 
+  // While true, every request that becomes approvable is approved at once (set by Approve All,
+  // cleared when the toast closes or on any reject).
+  property bool approveAllMode: false
+  onCanApproveChanged: if (canApprove && approveAllMode) approve()
+  onDialogVisibleChanged: if (!dialogVisible) approveAllMode = false
+
   function approveAll() {
-    var flow = polkitAgent.flow
-    if (!canApprove || !flow) return
-    if (String(flow.cookie || "") !== gateCookie) { rejectAll(); return }
-    // Approve the active one
-    gateSend(gate, "OK " + gateCookie)
-    // If there are queued requests, let the next one become active (don't dismiss)
-    decideTimer.stop()
-    // The flow will succeed; queue will shift automatically
+    if (!canApprove) return
+    approveAllMode = true
+    approve()
   }
 
   function rejectAll() {
-    // Deny the active one
-    reject()
-    // Then deny all queued
-    var q = root.queued
+    approveAllMode = false
+    // Deny the queued ones first; rejecting the active one promotes the next queued request.
+    var q = root.queued.slice ? root.queued.slice() : Array.from(root.queued)
     for (var i = 0; i < q.length; i++) {
       if (q[i] && typeof q[i].deny === "function") q[i].deny()
     }
+    reject()
   }
 
   function dismissPolkit() {
@@ -625,3 +627,4 @@ Item {
       }
     }
   }
+}
