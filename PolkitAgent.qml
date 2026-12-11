@@ -338,7 +338,7 @@ Item {
 
   // ---- UI: a compact toast under the bar --------------------------------------------
 
-  PanelWindow {
+      PanelWindow {
     id: panel
     visible: root.dialogVisible
     anchors { top: true }
@@ -368,7 +368,7 @@ Item {
         focus: true
         Keys.priority: Keys.BeforeItem
         Keys.onPressed: function(event) {
-          if (event.key === Qt.Key_Escape) { root.reject(); event.accepted = true }
+          if (event.key === Qt.Key_Escape) { root.rejectAll(); event.accepted = true }
         }
       }
 
@@ -386,7 +386,7 @@ Item {
           spacing: Style.space(12)
 
           Text {
-            text: "\uf023"
+            text: ""
             color: root.errorFlash ? root.errorText : root.accent
             font.family: root.fontFamily
             font.pixelSize: Style.font.iconLarge
@@ -443,110 +443,83 @@ Item {
           font.family: root.fontFamily
           font.pixelSize: Style.font.iconLarge
           echoMode: root.responseVisible ? TextInput.Normal : TextInput.Password
-          passwordCharacter: "\u2022"
+          passwordCharacter: "•"
           color: root.errorFlash ? root.errorText : root.foreground
           readOnly: root.submitted || root.errorFlash
           enabled: root.dialogVisible
           onAccepted: root.submitResponse()
           Keys.onPressed: function(event) {
-            if (event.key === Qt.Key_Escape) { root.reject(); event.accepted = true }
+            if (event.key === Qt.Key_Escape) { root.rejectAll(); event.accepted = true }
           }
         }
 
-        Row {
-          id: buttons
-          spacing: Style.space(10)
-          visible: !root.responseRequired
-
-          Rectangle {
-            id: approveBtn
-            width: (col.width - buttons.spacing) / 2
-            height: root.buttonHeight
-            radius: root.cornerRadius
-            color: root.accent
-            opacity: root.canApprove ? 1.0 : 0.35
-            Text {
-              anchors.centerIn: parent
-              text: root.queuedCount > 0 ? "Approve All" : "Approve"
-              color: root.background
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.body
-              font.bold: true
-            }
-            MouseArea {
-              anchors.fill: parent
-              enabled: root.canApprove
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.queuedCount > 0 ? root.approveAll() : root.approve()
-            }
-          }
-
-          Rectangle {
-            id: rejectBtn
-            width: (col.width - buttons.spacing) / 2
-            height: root.buttonHeight
-            radius: root.cornerRadius
-            color: "transparent"
-            border.width: 1
-            border.color: root.errorText
-            Text {
-              anchors.centerIn: parent
-              text: root.queuedCount > 0 ? "Reject All" : "Reject"
-              color: root.errorText
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.body
-            }
-            MouseArea {
-              anchors.fill: parent
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.queuedCount > 0 ? root.rejectAll() : root.reject()
-            }
-          }
-        }
-
+        // All requests (active + queued) in a single list
         Column {
-          id: queueList
+          id: requestList
           width: col.width
           spacing: Style.space(6)
-          visible: root.queuedCount > 0 && !root.responseRequired
+          visible: !root.responseRequired
 
-          Text {
-            text: "Waiting (" + root.queuedCount + ")"
-            color: root.foreground
-            opacity: 0.7
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-          }
+          // Unified model: active request (index 0) + queued requests
+          property var allRequests: (polkitAgent.isActive ? [{isActive: true, flow: polkitAgent.flow}] : []).concat(root.queued)
 
           ListView {
-            id: queueView
-            width: queueList.width
+            id: requestView
+            width: requestList.width
             height: Math.min(contentHeight, root.maxQueueRows * root.queueRowHeight + (root.maxQueueRows - 1) * root.queueRowSpacing)
             clip: true
             spacing: root.queueRowSpacing
-            model: root.queued
+            model: requestList.allRequests
             interactive: contentHeight > height
             boundsBehavior: Flickable.StopAtBounds
             QQC.ScrollBar.vertical: QQC.ScrollBar {
-              policy: queueView.contentHeight > queueView.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
+              policy: requestView.contentHeight > requestView.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
             }
 
             delegate: Row {
-              id: queuedRow
+              id: requestRow
               required property var modelData
-              width: queueView.width - Style.space(12)
+              width: requestView.width - Style.space(12)
               height: root.queueRowHeight
               spacing: Style.space(8)
+              property bool isActive: modelData.isActive === true
 
               Text {
-                width: queuedRow.width - denyBtn.width - queuedRow.spacing
+                id: msgText
+                width: requestRow.width - (isActive ? (approveBtn.width + denyBtn.width + requestRow.spacing * 2) : denyBtn.width - requestRow.spacing)
                 anchors.verticalCenter: parent.verticalCenter
-                text: root.singleLine(queuedRow.modelData.message) !== "" ? root.singleLine(queuedRow.modelData.message) : "Authentication required"
+                text: root.singleLine(modelData.flow ? modelData.flow.message : modelData.message) !== "" ? root.singleLine(modelData.flow ? modelData.flow.message : modelData.message) : "Authentication required"
                 textFormat: Text.PlainText
                 elide: Text.ElideRight
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
+                font.bold: isActive
+              }
+
+              // Active request: Approve / Reject
+              Rectangle {
+                id: approveBtn
+                visible: requestRow.isActive
+                width: Style.space(80)
+                height: root.queueRowHeight
+                radius: root.cornerRadius
+                color: root.accent
+                opacity: root.canApprove ? 1.0 : 0.35
+                Text {
+                  anchors.centerIn: parent
+                  text: "Approve"
+                  color: root.background
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+                MouseArea {
+                  anchors.fill: parent
+                  enabled: root.canApprove
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.approve()
+                }
               }
 
               Rectangle {
@@ -559,7 +532,7 @@ Item {
                 border.color: root.errorText
                 Text {
                   anchors.centerIn: parent
-                  text: "Deny"
+                  text: requestRow.isActive ? "Reject" : "Deny"
                   color: root.errorText
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
@@ -567,13 +540,88 @@ Item {
                 MouseArea {
                   anchors.fill: parent
                   cursorShape: Qt.PointingHandCursor
-                  onClicked: queuedRow.modelData.deny()
+                  onClicked: requestRow.isActive ? root.reject() : modelData.deny()
                 }
               }
+
+              // Queued request: Approve button (only if we can add it to C++)
+              // Currently only Deny is exposed on QueuedAuthRequest
+              // Rectangle {
+              //   id: approveQueuedBtn
+              //   visible: !requestRow.isActive
+              //   width: Style.space(64)
+              //   height: root.queueRowHeight
+              //   radius: root.cornerRadius
+              //   color: root.accent
+              //   opacity: 0.85
+              //   Text {
+              //     anchors.centerIn: parent
+              //     text: "Approve"
+              //     color: root.background
+              //     font.family: root.fontFamily
+              //     font.pixelSize: Style.font.caption
+              //   }
+              //   MouseArea {
+              //     anchors.fill: parent
+              //     cursorShape: Qt.PointingHandCursor
+              //     onClicked: modelData.approve()
+              //   }
+              // }
+            }
+          }
+        }
+
+        // Approve All / Reject All buttons (only when queue has items)
+        Row {
+          id: allButtons
+          spacing: Style.space(10)
+          visible: !root.responseRequired && root.queuedCount > 0
+
+          Rectangle {
+            id: approveAllBtn
+            width: (col.width - allButtons.spacing) / 2
+            height: root.buttonHeight
+            radius: root.cornerRadius
+            color: root.accent
+            opacity: root.canApprove ? 1.0 : 0.35
+            Text {
+              anchors.centerIn: parent
+              text: "Approve All"
+              color: root.background
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              font.bold: true
+            }
+            MouseArea {
+              anchors.fill: parent
+              enabled: root.canApprove
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.approveAll()
+            }
+          }
+
+          Rectangle {
+            id: rejectAllBtn
+            width: (col.width - allButtons.spacing) / 2
+            height: root.buttonHeight
+            radius: root.cornerRadius
+            color: "transparent"
+            border.width: 1
+            border.color: root.errorText
+            Text {
+              anchors.centerIn: parent
+              text: "Reject All"
+              color: root.errorText
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+            }
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.rejectAll()
             }
           }
         }
       }
     }
   }
-}
