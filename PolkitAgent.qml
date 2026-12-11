@@ -63,11 +63,22 @@ Item {
 
   // Requests waiting behind the active one. Needs a Quickshell whose PolkitAgent has `queue`;
   // on one without it this stays empty and the list is hidden (one request at a time).
-  readonly property var queued: polkitAgent.queue ? polkitAgent.queue.values : []
+  readonly property var queued: polkitAgent.isRegistered && polkitAgent.queue ? polkitAgent.queue.values : []
 
-  // Filled by the shell from this plugin's entry in shell.json, e.g. { "id": "nick.approve-gate", "maxQueueRows": 6 }.
-  property var settings: ({})
-  readonly property int maxQueueRows: Math.max(1, Math.floor(Number(settings && settings.maxQueueRows) || 4))
+  // The shell gives services no `settings` (only bar widgets get them), so read this plugin's
+  // bar layout entry from the shell's bar config, e.g. { "id": "nick.approve-gate", "maxQueueRows": 6 }.
+  property var shell: null
+  readonly property int maxQueueRows: {
+    var layout = shell && shell.barConfig && shell.barConfig.layout ? shell.barConfig.layout : {}
+    for (var section in layout) {
+      var entries = layout[section]
+      if (!Array.isArray(entries)) continue
+      for (var i = 0; i < entries.length; i++)
+        if (entries[i] && entries[i].id === "nick.approve-gate" && entries[i].maxQueueRows !== undefined)
+          return Math.max(1, Math.floor(Number(entries[i].maxQueueRows) || 4))
+    }
+    return 4
+  }
   readonly property int queueRowHeight: Style.space(26)
   readonly property int queueRowSpacing: Style.space(6)
   readonly property int queuedCount: queued ? queued.length : 0

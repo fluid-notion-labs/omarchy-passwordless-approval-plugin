@@ -119,3 +119,20 @@ real shell, bar widget, cancel while PAM is running.
 - `-display gtk` works through `QEMU_EXTRA`. A screenshot taken through the QMP `screendump`
   command comes out garbled (scaling); use a screenshot of the VM window instead.
 - Two overlapping `pkexec` calls hang the older one (Quickshell bug, see README).
+
+## Automated-ish run (added later)
+
+- Guest setup in one script: `test/vm/setup-guest.sh` (run in the guest; `BUILD_QS=1` also builds the patched
+  Quickshell, about 20 min with 3 CPUs). Helper `test/vm/pk-many.sh [N]` starts N overlapping `pkexec true`.
+  Both were copied/used by hand in the first run; the full script was not re-run end to end.
+- `-display gtk` needs `QEMU_EXTRA="-display gtk"`; vm-boot still prints `-display none` but the window opens.
+- Snapshots work: `savevm ready` / `loadvm ready` via QMP `human-monitor-command` (took ~10 s, 3.7 GiB in the overlay).
+- The guest locks after 300 s idle and `omarchy restart shell` refuses while locked. Unlock with `wtype omarchy; wtype -k Return`
+  (from the desktop env) or set `idle` to a large value in shell.json.
+- Run `pkexec` from the desktop session: `hyprctl dispatch 'hl.dsp.exec_cmd("/home/omarchy/pk-many.sh 4")'`.
+- Screenshots: `grim` in the guest (env `XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1`); QMP abs pointer 0..32767
+  maps to the whole guest screen (682x823 in this run).
+- Services get no `settings` from the shell (only bar widgets do). `maxQueueRows` is read from the plugin's
+  bar layout entry in shell.json (`{"id":"nick.approve-gate","maxQueueRows":2}`).
+- Patched Quickshell: `PolkitAgent.queue` is CONSTANT and empty before the agent is registered, so the plugin
+  binds `queued` only after `isRegistered`.
