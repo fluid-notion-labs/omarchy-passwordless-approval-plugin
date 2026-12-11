@@ -21,6 +21,7 @@ fi
 S mkdir -p /usr/local/libexec
 S install -m 0755 -o root -g root gate/target/release/approve-gate /usr/local/libexec/approve-gate
 S ./install-pam.sh
+install -m 0755 pkexec-context ~/pkexec-context
 
 rm -rf .git && git init -q && git add -A && git -c user.email=a@b -c user.name=t commit -qm vm
 rm -rf ~/.config/omarchy/plugins/nick.approve-gate
