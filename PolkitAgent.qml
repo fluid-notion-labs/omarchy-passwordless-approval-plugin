@@ -7,13 +7,15 @@
 // Quickshell serialises requests, so the gate that connects always belongs to the
 // current polkitAgent.flow.
 import QtQuick
+import QtQuick.FileIO
 import Quickshell
 import Quickshell.Io
 import Quickshell.Services.Polkit
 import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
-import QtQuick.Controls as QQC
+import QtQuick
+import QtQuick.FileIO.Controls as QQC
 import qs.Ui
 
 Item {
@@ -53,6 +55,7 @@ Item {
   // The gate connection attached to the current flow, and the cookie we told it.
   property var gate: null
   property string gateCookie: ""
+  property string currentContext: ""
 
   readonly property string runtimeDir: String(Quickshell.env("XDG_RUNTIME_DIR") || "")
   readonly property string socketDir: runtimeDir !== "" ? runtimeDir + "/omarchy-approve" : ""
@@ -83,7 +86,11 @@ Item {
   readonly property int queueRowSpacing: Style.space(6)
   readonly property int queuedCount: queued ? queued.length : 0
   readonly property bool canApprove: gate !== null && armed && !decided && !responseRequired
-  readonly property string heading: singleLine(currentMessage) !== "" ? singleLine(currentMessage) : "Authentication required"
+  readonly property string heading: {
+    var base = singleLine(currentMessage) !== "" ? singleLine(currentMessage) : "Authentication required"
+    if (currentContext !== "") return base + "\n" + currentContext
+    return base
+  }
   readonly property string statusText: {
     if (responseRequired) return "Approval gate unavailable. Enter your password:"
     if (decided) return "Waiting for the system..."
@@ -219,6 +226,16 @@ Item {
     decided = false
     armed = false
     submitted = false
+    // Read context written by pkexec-context wrapper
+    var ctxFile = runtimeDir + "/context-newest"
+    var ctx = ""
+    try { ctx = FileIO.readFile(ctxFile) } catch (e) {}
+    if (ctx !== "") {
+      currentContext = ctx
+      FileIO.removeFile(ctxFile)
+    } else {
+      currentContext = ""
+    }
     syncFromFlow()
     if (!responseRequired) decideTimer.restart()
     Qt.callLater(refocus)
@@ -438,8 +455,6 @@ Item {
           spacing: Style.space(10)
           visible: !root.responseRequired
 
-          property bool hasQueue: root.queuedCount > 0
-
           Rectangle {
             id: approveBtn
             width: (col.width - buttons.spacing) / 2
@@ -449,7 +464,7 @@ Item {
             opacity: root.canApprove ? 1.0 : 0.35
             Text {
               anchors.centerIn: parent
-              text: buttons.hasQueue ? "Approve All" : "Approve"
+              text: root.queuedCount > 0 ? "Approve All" : "Approve"
               color: root.background
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -459,7 +474,7 @@ Item {
               anchors.fill: parent
               enabled: root.canApprove
               cursorShape: Qt.PointingHandCursor
-              onClicked: buttons.hasQueue ? root.approveAll() : root.approve()
+              onClicked: root.queuedCount > 0 ? root.approveAll() : root.approve()
             }
           }
 
@@ -473,7 +488,7 @@ Item {
             border.color: root.errorText
             Text {
               anchors.centerIn: parent
-              text: buttons.hasQueue ? "Reject All" : "Reject"
+              text: root.queuedCount > 0 ? "Reject All" : "Reject"
               color: root.errorText
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -481,7 +496,7 @@ Item {
             MouseArea {
               anchors.fill: parent
               cursorShape: Qt.PointingHandCursor
-              onClicked: buttons.hasQueue ? root.rejectAll() : root.reject()
+              onClicked: root.queuedCount > 0 ? root.rejectAll() : root.reject()
             }
           }
         }

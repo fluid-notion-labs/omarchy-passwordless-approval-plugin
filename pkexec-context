@@ -1,0 +1,17 @@
+#!/bin/bash
+# pkexec-context: run a command with pkexec, showing a context string in the approval toast.
+# Usage: pkexec-context "context string" command [args...]
+set -euo pipefail
+if [[ $# -lt 2 ]]; then
+  echo "Usage: pkexec-context "context string" command [args...]" >&2
+  exit 1
+fi
+ctx="$1"; shift
+uid=$(id -u)
+rundir="/run/user/$uid/omarchy-approve"
+mkdir -p -m 700 "$rundir"
+# Write context to a file the agent will read on new flow
+echo -n "$ctx" > "$rundir/context-newest"
+# Clean up after a delay (agent reads quickly on flow start)
+(sleep 5; rm -f "$rundir/context-newest") &
+exec pkexec "$@"
