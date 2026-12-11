@@ -438,8 +438,10 @@ Item {
           spacing: Style.space(10)
           visible: !root.responseRequired
 
+          property bool hasQueue: root.queuedCount > 0
+
           Rectangle {
-            id: approveAllBtn
+            id: approveBtn
             width: (col.width - buttons.spacing) / 2
             height: root.buttonHeight
             radius: root.cornerRadius
@@ -447,7 +449,7 @@ Item {
             opacity: root.canApprove ? 1.0 : 0.35
             Text {
               anchors.centerIn: parent
-              text: "Approve All"
+              text: buttons.hasQueue ? "Approve All" : "Approve"
               color: root.background
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -457,12 +459,12 @@ Item {
               anchors.fill: parent
               enabled: root.canApprove
               cursorShape: Qt.PointingHandCursor
-              onClicked: root.approveAll()
+              onClicked: buttons.hasQueue ? root.approveAll() : root.approve()
             }
           }
 
           Rectangle {
-            id: rejectAllBtn
+            id: rejectBtn
             width: (col.width - buttons.spacing) / 2
             height: root.buttonHeight
             radius: root.cornerRadius
@@ -471,7 +473,7 @@ Item {
             border.color: root.errorText
             Text {
               anchors.centerIn: parent
-              text: "Reject All"
+              text: buttons.hasQueue ? "Reject All" : "Reject"
               color: root.errorText
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -479,7 +481,7 @@ Item {
             MouseArea {
               anchors.fill: parent
               cursorShape: Qt.PointingHandCursor
-              onClicked: root.rejectAll()
+              onClicked: buttons.hasQueue ? root.rejectAll() : root.reject()
             }
           }
         }
